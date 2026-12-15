@@ -1,15 +1,24 @@
 import React, { useMemo, useState } from 'react';
 import { getErdEntry } from '../services/erdDecoder';
 import type { LiveErdRecord, LogMessage, ScannerStatus } from '../types/erd';
+import { IosSwitch } from './IosSwitch';
 
 interface RawSnifferViewProps {
   linkConnected: boolean;
+  passiveSniffer: boolean;
+  snifferRecording: boolean;
+  snifferLines: string[];
   diagRunning: boolean;
   diagDone: number;
   diagTotal: number;
   status: ScannerStatus;
   liveErds: Record<string, LiveErdRecord>;
   logs: LogMessage[];
+  onTogglePassiveSniffer: () => void;
+  onStartSnifferRec: () => void;
+  onStopSnifferRec: () => void;
+  onClearSnifferRec: () => void;
+  onCopySnifferLog: () => void;
   onSendCmd: (cmd: Record<string, unknown>) => void;
   onDeepDiscovery: () => void;
   onStopDiag: () => void;
@@ -18,12 +27,20 @@ interface RawSnifferViewProps {
 
 export function RawSnifferView({
   linkConnected,
+  passiveSniffer,
+  snifferRecording,
+  snifferLines,
   diagRunning,
   diagDone,
   diagTotal,
   status,
   liveErds,
   logs,
+  onTogglePassiveSniffer,
+  onStartSnifferRec,
+  onStopSnifferRec,
+  onClearSnifferRec,
+  onCopySnifferLog,
   onSendCmd,
   onDeepDiscovery,
   onStopDiag,
@@ -35,6 +52,8 @@ export function RawSnifferView({
   const [scanStart, setScanStart] = useState('0x0000');
   const [scanEnd, setScanEnd] = useState('0x0040');
   const [erdFilter, setErdFilter] = useState('');
+
+  const txBlocked = !linkConnected || passiveSniffer;
 
   const respondedList = useMemo(() => {
     const q = erdFilter.trim().toLowerCase();
@@ -56,10 +75,88 @@ export function RawSnifferView({
 
   return (
     <div className="stack-list">
+      {/* Passive Sniffer (Listen-Only for Y-splitter) */}
+      <section
+        className={`oled-card ${passiveSniffer ? 'oled-card-service' : ''}`}
+        aria-label="Passive Sniffer Listen-Only"
+      >
+        <div className="row-between">
+          <div>
+            <h2 className="card-title-primary">Passive Sniffer (тихий режим для Y-сплиттера)</h2>
+            <p className="card-subtitle">
+              {passiveSniffer
+                ? 'Listen-Only активен: Auto-Poll остановлен, передача на шину заблокирована'
+                : 'Останавливает все запросы и слушает входящие кадры между платой и SmartHQ / UI'}
+            </p>
+          </div>
+          <IosSwitch
+            checked={passiveSniffer}
+            tone="amber"
+            label="Passive Sniffer Listen-Only"
+            onToggle={onTogglePassiveSniffer}
+          />
+        </div>
+
+        <div className="row-wrap">
+          {!snifferRecording ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-green"
+              onClick={onStartSnifferRec}
+            >
+              Старт записи
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              onClick={onStopSnifferRec}
+            >
+              Стоп ({snifferLines.length})
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={snifferLines.length === 0}
+            onClick={onCopySnifferLog}
+          >
+            Скопировать лог ({snifferLines.length})
+          </button>
+
+          {snifferLines.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={onClearSnifferRec}
+            >
+              Очистить
+            </button>
+          )}
+        </div>
+
+        <div className="log-box" aria-live="polite">
+          {snifferLines.length === 0 ? (
+            <div className="log-line">
+              {snifferRecording
+                ? 'Запись активна — ожидание входящих RX-кадров с шины...'
+                : 'Нажмите «Старт записи» и включите Passive Sniffer для захвата кадров с Y-сплиттера.'}
+            </div>
+          ) : (
+            snifferLines.slice(0, 120).map((line, idx) => (
+              <div key={`${idx}-${line.slice(0, 18)}`} className="log-line log-raw">
+                {line}
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+
       <section className="oled-card">
         <div className="row-between">
           <div>
-            <h2 className="card-title-primary">Discovery &amp; Sniffer</h2>
+            <h2 className="card-title-primary">Discovery &amp; Export</h2>
             <p className="card-subtitle">
               0x0000–0x01FF, 0x2000–0x24FF, 0xF000–0xF200 (вкл. Unknown ERD)
             </p>
@@ -74,7 +171,7 @@ export function RawSnifferView({
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={!linkConnected}
+              disabled={txBlocked}
               onClick={onDeepDiscovery}
             >
               Глубокий поиск ERD (2305)
@@ -108,6 +205,8 @@ export function RawSnifferView({
 
         <div className="row-wrap">
           <input
+            id="raw-dst-input"
+            name="dstInput"
             className="input mono input-grow"
             aria-label="Адрес dst"
             value={dstInput}
@@ -117,7 +216,7 @@ export function RawSnifferView({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() => onSendCmd({ cmd: 'addr', dst: dstInput })}
           >
             Set dst
@@ -128,12 +227,14 @@ export function RawSnifferView({
             disabled={!linkConnected}
             onClick={() => onSendCmd({ cmd: 'sniff', on: !status.sniff })}
           >
-            {status.sniff ? 'Sniff ON' : 'Sniff OFF'}
+            {status.sniff ? 'HW Sniff ON' : 'HW Sniff OFF'}
           </button>
         </div>
 
         <div className="row-wrap">
           <input
+            id="raw-erd-input"
+            name="manualErd"
             className="input mono input-grow"
             aria-label="ERD"
             value={manualErd}
@@ -143,12 +244,14 @@ export function RawSnifferView({
           <button
             type="button"
             className="btn btn-sm btn-primary"
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() => onSendCmd({ cmd: 'read', erd: manualErd })}
           >
             Read
           </button>
           <input
+            id="raw-hex-input"
+            name="manualHex"
             className="input mono input-grow"
             aria-label="HEX payload"
             value={manualHex}
@@ -158,7 +261,7 @@ export function RawSnifferView({
           <button
             type="button"
             className="btn btn-sm btn-danger"
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() => onSendCmd({ cmd: 'write', erd: manualErd, hex: manualHex })}
           >
             Write
@@ -167,6 +270,8 @@ export function RawSnifferView({
 
         <div className="row-wrap">
           <input
+            id="raw-scan-start"
+            name="scanStart"
             className="input mono input-grow"
             aria-label="Начало скана"
             value={scanStart}
@@ -174,6 +279,8 @@ export function RawSnifferView({
             placeholder="0x0000"
           />
           <input
+            id="raw-scan-end"
+            name="scanEnd"
             className="input mono input-grow"
             aria-label="Конец скана"
             value={scanEnd}
@@ -183,7 +290,7 @@ export function RawSnifferView({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() => onSendCmd({ cmd: 'scan', start: scanStart, end: scanEnd })}
           >
             HW Scan
@@ -197,13 +304,15 @@ export function RawSnifferView({
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() => onSendCmd({ cmd: 'sub' })}
           >
             GEA3 Sub
           </button>
         </div>
         <input
+          id="raw-erd-filter"
+          name="erdFilter"
           className="input"
           type="search"
           placeholder="Поиск по ERD, имени или HEX..."
@@ -228,7 +337,7 @@ export function RawSnifferView({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      disabled={!linkConnected}
+                      disabled={txBlocked}
                       onClick={() => onSendCmd({ cmd: 'read', erd: rec.erd })}
                     >
                       Read

@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   getComponentsForCategory,
+  getConsumerControlsForCategory,
   isOptionActiveForCard,
   isServiceModeActive,
   isUiLocked,
   type ComponentCardSpec,
+  type DryerFuelType,
 } from '../services/componentProfiles';
 import { getErdEntry } from '../services/erdDecoder';
 import {
@@ -25,40 +27,57 @@ export interface WriteRequestPayload {
 
 interface ComponentControlViewProps {
   applianceCategory: ApplianceCategory;
+  dryerFuel: DryerFuelType;
+  dryerFuelAutoDetected: boolean;
+  onSelectDryerFuel: (fuel: DryerFuelType) => void;
   linkConnected: boolean;
+  passiveSniffer: boolean;
   diagRunning: boolean;
   liveErds: Record<string, LiveErdRecord>;
   showTechHex: boolean;
-  confirmWrites: boolean;
   pendingWrite: WriteRequestPayload | null;
-  onToggleConfirmWrites: () => void;
   onRequestWrite: (req: WriteRequestPayload) => void;
   onConfirmWrite: (req: WriteRequestPayload) => void;
   onCancelWrite: () => void;
   onReadErds: (erds: string[], label: string) => void;
+  onOpenSniffer: () => void;
 }
 
 export function ComponentControlView({
   applianceCategory,
+  dryerFuel,
+  dryerFuelAutoDetected,
+  onSelectDryerFuel,
   linkConnected,
+  passiveSniffer,
   diagRunning,
   liveErds,
   showTechHex,
-  confirmWrites,
   pendingWrite,
-  onToggleConfirmWrites,
   onRequestWrite,
   onConfirmWrite,
   onCancelWrite,
   onReadErds,
+  onOpenSniffer,
 }: ComponentControlViewProps): React.ReactElement {
+  const [showConsumerSection, setShowConsumerSection] = useState(true);
   const [showAdvancedRw, setShowAdvancedRw] = useState(false);
   const [rwSearch, setRwSearch] = useState('');
   const [customHexMap, setCustomHexMap] = useState<Record<string, string>>({});
 
   const serviceModeOn = isServiceModeActive(liveErds);
   const uiLocked = isUiLocked(liveErds);
-  const cards = useMemo(() => getComponentsForCategory(applianceCategory), [applianceCategory]);
+  const txBlocked = !linkConnected || passiveSniffer;
+  const isDryer = applianceCategory === 'dryer' || applianceCategory === 'other';
+
+  const serviceCards = useMemo(
+    () => getComponentsForCategory(applianceCategory, dryerFuel),
+    [applianceCategory, dryerFuel],
+  );
+  const consumerCards = useMemo(
+    () => getConsumerControlsForCategory(applianceCategory),
+    [applianceCategory],
+  );
 
   const advancedRwList = useMemo(() => {
     if (!showAdvancedRw) return [];
@@ -85,32 +104,220 @@ export function ComponentControlView({
     return 'Standby';
   };
 
-  return (
-    <div className="stack-list">
-      {/* Sticky Service Mode Control Banner */}
-      <section className={`oled-card ${serviceModeOn ? 'oled-card-service' : ''}`} aria-label="Service Mode Control">
+  const renderControlCard = (card: ComponentCardSpec): React.ReactElement => {
+    if (card.controlType === 'pending_probe') {
+      return (
+        <article key={card.id} className="oled-card">
+          <div className="row-between">
+            <div>
+              <h3 className="card-title-primary">{card.title}</h3>
+              <p className="card-subtitle">{card.subtitle}</p>
+            </div>
+            <span className="pill-tag pill-amber">Sniffer ERD</span>
+          </div>
+
+          {card.metricErds && card.metricErds.length > 0 && (
+            <div className="metric-strip">
+              {card.metricErds.map((m) => {
+                const rec = liveErds[m.erd];
+                return (
+                  <div key={m.erd} className="metric-chip">
+                    <div className="metric-chip-label">
+                      {m.label}
+                      {showTechHex ? ` (${m.erd})` : ''}
+                    </div>
+                    <div className="metric-chip-val">{rec ? rec.decodedSummary : '—'}</div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="row-between">
+            <span className="card-subtitle">Ожидает сервисный ERD (захват через Sniffer)</span>
+            <div className="row-wrap">
+              <button
+                type="button"
+                className="btn btn-sm btn-amber"
+                disabled={txBlocked || diagRunning}
+                onClick={() => onReadErds(card.probeErds ?? card.feedbackErds, `Probe ${card.title}`)}
+              >
+                Probe
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={onOpenSniffer}
+              >
+                Sniffer
+              </button>
+            </div>
+          </div>
+        </article>
+      );
+    }
+
+    const statusText = getFeedbackBadge(card);
+    const isActiveOn =
+      statusText.toLowerCase().includes('on') ||
+      statusText.toLowerCase().includes('enabled') ||
+      statusText.toLowerCase().includes('active') ||
+      statusText.toLowerCase().includes('locked') ||
+      statusText.toLowerCase().includes('high') ||
+      statusText.toLowerCase().includes('medium') ||
+      statusText.toLowerCase().includes('low');
+
+    return (
+      <article key={card.id} className="oled-card">
         <div className="row-between">
           <div>
-            <h2 className="card-title-primary">
-              {serviceModeOn ? 'Service Mode ON' : 'Consumer Mode'}
-            </h2>
+            <h3 className="card-title-primary">{card.title}</h3>
             <p className="card-subtitle">
-              {serviceModeOn
-                ? 'Плата в сервисном режиме — доступны прямые тесты узлов'
-                : 'Переключите для активации сервисного режима платы'}
-              {showTechHex ? ' · 0x0036 / 0x200E' : ''}
+              {card.dynamicDrumLight
+                ? serviceModeOn
+                  ? 'Сервисный режим: прямая запись состояния подсветки'
+                  : 'Обычный режим: запрос подсветки с проверкой состояния'
+                : card.subtitle}
+            </p>
+          </div>
+          <span className={`pill-tag ${isActiveOn ? 'pill-green' : ''}`}>{statusText}</span>
+        </div>
+
+        {card.metricErds && card.metricErds.length > 0 && (
+          <div className="metric-strip">
+            {card.metricErds.map((m) => {
+              const rec = liveErds[m.erd];
+              return (
+                <div key={m.erd} className="metric-chip">
+                  <div className="metric-chip-label">
+                    {m.label}
+                    {showTechHex ? ` (${m.erd})` : ''}
+                  </div>
+                  <div className="metric-chip-val">{rec ? rec.decodedSummary : '—'}</div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {card.controlType === 'toggle' || card.controlType === 'segmented' ? (
+          <div className="segmented-control" role="group" aria-label={card.title}>
+            {card.options.map((opt) => {
+              const active = isOptionActiveForCard(opt, card, liveErds);
+              const isOffLabel = opt.label.toLowerCase() === 'off';
+              const activeCls = active
+                ? isOffLabel
+                  ? 'seg-btn-active-off'
+                  : 'seg-btn-active'
+                : '';
+              const resolvedErd = card.dynamicDrumLight
+                ? serviceModeOn
+                  ? '0x217C'
+                  : '0x217D'
+                : opt.erd;
+              return (
+                <button
+                  key={`${card.id}-${opt.label}-${opt.hex}`}
+                  type="button"
+                  disabled={txBlocked}
+                  className={`seg-btn ${activeCls}`}
+                  onClick={() =>
+                    onRequestWrite({
+                      erd: resolvedErd,
+                      hex: opt.hex,
+                      label: `${card.title}: ${opt.label}`,
+                      readAfter: card.dynamicDrumLight ? ['0x217C', '0x217D'] : card.feedbackErds,
+                      forceConfirm: opt.dangerous,
+                    })
+                  }
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="row-wrap">
+            {card.options.map((opt) => (
+              <button
+                key={`${card.id}-${opt.label}-${opt.hex}`}
+                type="button"
+                disabled={txBlocked}
+                className={`btn btn-sm ${
+                  opt.variant === 'danger'
+                    ? 'btn-danger'
+                    : opt.variant === 'primary'
+                      ? 'btn-primary'
+                      : ''
+                }`}
+                onClick={() =>
+                  onRequestWrite({
+                    erd: opt.erd,
+                    hex: opt.hex,
+                    label: `${card.title}: ${opt.label}`,
+                    readAfter: card.feedbackErds,
+                    forceConfirm: opt.dangerous,
+                  })
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {showTechHex && (
+          <div className="row-between">
+            <span className="tech-meta">
+              {card.dynamicDrumLight
+                ? `Target: ${serviceModeOn ? '0x217C' : '0x217D'} · Verify: 0x217C`
+                : `Feedback: ${card.feedbackErds.join(', ')}`}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={txBlocked || diagRunning}
+              onClick={() => onReadErds(card.feedbackErds, card.title)}
+            >
+              Read
+            </button>
+          </div>
+        )}
+      </article>
+    );
+  };
+
+  return (
+    <div className="stack-list">
+      {passiveSniffer && (
+        <section className="confirm-banner" role="status">
+          <div className="confirm-title">Passive Sniffer активен (Listen-Only)</div>
+          <div className="card-subtitle">
+            Передача команд на шину заблокирована. Отключите Passive Sniffer в Raw &amp; Sniffer для запуска тестов.
+          </div>
+        </section>
+      )}
+
+      {/* Simplified Service Mode Card */}
+      <section className={`oled-card ${serviceModeOn ? 'oled-card-service' : ''}`} aria-label="Service Mode">
+        <div className="row-between">
+          <div>
+            <h2 className="card-title-primary">Режим диагностики (Service Mode)</h2>
+            <p className="card-subtitle">
+              {serviceModeOn ? 'Сервисный режим активен' : 'Обычный режим (Consumer)'}
+              {showTechHex ? ' · 0x0036' : ''}
             </p>
           </div>
           <IosSwitch
             checked={serviceModeOn}
-            disabled={!linkConnected}
+            disabled={txBlocked}
             tone="amber"
-            label="Service Mode"
+            label="Режим диагностики (Service Mode)"
             onToggle={() =>
               onRequestWrite({
                 erd: '0x0036',
                 hex: serviceModeOn ? '00' : '01',
-                label: serviceModeOn ? 'Exit Service Mode' : 'Enter Service Mode',
+                label: serviceModeOn ? 'Выключить Service Mode' : 'Включить Service Mode',
                 readAfter: ['0x0036', '0x200E'],
               })
             }
@@ -121,7 +328,7 @@ export function ComponentControlView({
           <button
             type="button"
             className={`btn btn-sm ${uiLocked ? 'btn-amber' : ''}`}
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() =>
               onRequestWrite({
                 erd: '0x0004',
@@ -136,29 +343,13 @@ export function ComponentControlView({
 
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
-            disabled={!linkConnected}
-            onClick={() =>
-              onRequestWrite({
-                erd: '0x0036',
-                hex: '00',
-                label: 'Exit Service Mode',
-                readAfter: ['0x0036', '0x200E'],
-              })
-            }
-          >
-            Exit Service Mode
-          </button>
-
-          <button
-            type="button"
             className="btn btn-sm btn-danger"
-            disabled={!linkConnected}
+            disabled={txBlocked}
             onClick={() =>
               onRequestWrite({
                 erd: '0x0032',
                 hex: '01',
-                label: 'Reset Control Board (1s)',
+                label: 'Reset Board (перезагрузка платы)',
                 readAfter: ['0x0001'],
                 forceConfirm: true,
               })
@@ -166,18 +357,6 @@ export function ComponentControlView({
           >
             Reset Board
           </button>
-        </div>
-
-        <div className="row-between">
-          <span className="card-subtitle">
-            Профиль: {getApplianceLabelEn(applianceCategory)} · Подтверждение Write
-          </span>
-          <IosSwitch
-            checked={confirmWrites}
-            tone="blue"
-            label="Подтверждать Write"
-            onToggle={onToggleConfirmWrites}
-          />
         </div>
       </section>
 
@@ -193,7 +372,7 @@ export function ComponentControlView({
             <button
               type="button"
               className="btn btn-sm btn-danger"
-              disabled={!linkConnected}
+              disabled={txBlocked}
               onClick={() => onConfirmWrite(pendingWrite)}
             >
               Отправить
@@ -205,162 +384,72 @@ export function ComponentControlView({
         </section>
       )}
 
+      {/* Dryer Fuel Profile Selector (Gas vs Electric) */}
+      {isDryer && (
+        <section className="oled-card" aria-label="Профиль сушилки Gas или Electric">
+          <div className="row-between">
+            <div>
+              <h3 className="card-title-primary">
+                Профиль: {dryerFuel === 'gas' ? 'Gas Dryer' : 'Electric Dryer'}
+              </h3>
+              <p className="card-subtitle">
+                {dryerFuelAutoDetected
+                  ? 'Определено автоматически по модели'
+                  : 'Выбрано вручную'}
+              </p>
+            </div>
+            <span className={`pill-tag ${dryerFuel === 'gas' ? 'pill-amber' : 'pill-blue'}`}>
+              {dryerFuel === 'gas' ? 'GAS' : 'ELECTRIC'}
+            </span>
+          </div>
+          <div className="segmented-control" role="group" aria-label="Выбор типа сушилки">
+            <button
+              type="button"
+              className={`seg-btn ${dryerFuel === 'gas' ? 'seg-btn-blue' : ''}`}
+              onClick={() => onSelectDryerFuel('gas')}
+            >
+              Gas Dryer
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${dryerFuel === 'electric' ? 'seg-btn-blue' : ''}`}
+              onClick={() => onSelectDryerFuel('electric')}
+            >
+              Electric Dryer
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Service Component Tests */}
       <p className="section-label">
-        Component Tests ({getApplianceLabelEn(applianceCategory)})
+        Component Tests ({isDryer ? (dryerFuel === 'gas' ? 'Gas Dryer' : 'Electric Dryer') : getApplianceLabelEn(applianceCategory)})
       </p>
+      {serviceCards.map(renderControlCard)}
 
-      {cards.map((card) => {
-        const statusText = getFeedbackBadge(card);
-        const isActiveOn =
-          statusText.toLowerCase().includes('on') ||
-          statusText.toLowerCase().includes('enabled') ||
-          statusText.toLowerCase().includes('active') ||
-          statusText.toLowerCase().includes('locked') ||
-          statusText.toLowerCase().includes('high') ||
-          statusText.toLowerCase().includes('medium') ||
-          statusText.toLowerCase().includes('low');
-
-        return (
-          <article key={card.id} className="oled-card">
-            <div className="row-between">
-              <div>
-                <h3 className="card-title-primary">{card.title}</h3>
-                <p className="card-subtitle">{card.subtitle}</p>
-              </div>
-              <div className="row-wrap">
-                {card.isProbe && <span className="pill-tag pill-amber">Service Mode / Probe</span>}
-                <span className={`pill-tag ${isActiveOn ? 'pill-green' : ''}`}>{statusText}</span>
-              </div>
-            </div>
-
-            {card.metricErds && card.metricErds.length > 0 && (
-              <div className="metric-strip">
-                {card.metricErds.map((m) => {
-                  const rec = liveErds[m.erd];
-                  return (
-                    <div key={m.erd} className="metric-chip">
-                      <div className="metric-chip-label">
-                        {m.label}
-                        {showTechHex ? ` (${m.erd})` : ''}
-                      </div>
-                      <div className="metric-chip-val">
-                        {rec ? rec.decodedSummary : '—'}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {card.controlType === 'toggle' || card.controlType === 'segmented' ? (
-              <div className="segmented-control" role="group" aria-label={card.title}>
-                {card.options.map((opt) => {
-                  const active = isOptionActiveForCard(opt, card, liveErds);
-                  const isOffLabel = opt.label.toLowerCase() === 'off';
-                  const activeCls = active
-                    ? isOffLabel
-                      ? 'seg-btn-active-off'
-                      : 'seg-btn-active'
-                    : '';
-                  return (
-                    <button
-                      key={`${card.id}-${opt.label}-${opt.hex}`}
-                      type="button"
-                      disabled={!linkConnected}
-                      className={`seg-btn ${activeCls}`}
-                      onClick={() =>
-                        onRequestWrite({
-                          erd: opt.erd,
-                          hex: opt.hex,
-                          label: `${card.title}: ${opt.label}`,
-                          readAfter: card.feedbackErds,
-                          forceConfirm: opt.dangerous,
-                        })
-                      }
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="row-wrap">
-                {card.options.map((opt) => (
-                  <button
-                    key={`${card.id}-${opt.label}-${opt.hex}`}
-                    type="button"
-                    disabled={!linkConnected}
-                    className={`btn btn-sm ${
-                      opt.variant === 'danger'
-                        ? 'btn-danger'
-                        : opt.variant === 'primary'
-                          ? 'btn-primary'
-                          : ''
-                    }`}
-                    onClick={() =>
-                      onRequestWrite({
-                        erd: opt.erd,
-                        hex: opt.hex,
-                        label: `${card.title}: ${opt.label}`,
-                        readAfter: card.feedbackErds,
-                        forceConfirm: opt.dangerous,
-                      })
-                    }
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {card.fallbackOptions && card.fallbackOptions.length > 0 && (
-              <div className="row-wrap">
-                {card.fallbackOptions.map((fb) => (
-                  <button
-                    key={`${card.id}-fb-${fb.erd}-${fb.hex}`}
-                    type="button"
-                    disabled={!linkConnected}
-                    className="btn btn-sm btn-ghost"
-                    onClick={() =>
-                      onRequestWrite({
-                        erd: fb.erd,
-                        hex: fb.hex,
-                        label: `${card.title}: ${fb.label}`,
-                        readAfter: card.feedbackErds,
-                      })
-                    }
-                  >
-                    {fb.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="row-between">
-              <span className="tech-meta">
-                {showTechHex
-                  ? `Feedback: ${card.feedbackErds.join(', ')}`
-                  : 'Автопроверка состояния после команды'}
-              </span>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                disabled={!linkConnected || diagRunning}
-                onClick={() => onReadErds(card.feedbackErds, card.title)}
-              >
-                Read
-              </button>
-            </div>
-          </article>
-        );
-      })}
+      {/* Separate Consumer Cycle Controls */}
+      {consumerCards.length > 0 && (
+        <>
+          <div className="row-between">
+            <p className="section-label">Управление циклом (Consumer)</p>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setShowConsumerSection((v) => !v)}
+            >
+              {showConsumerSection ? 'Свернуть' : 'Развернуть'}
+            </button>
+          </div>
+          {showConsumerSection && consumerCards.map(renderControlCard)}
+        </>
+      )}
 
       {/* Collapsible Catalog RW Registers */}
       <section className="oled-card">
         <div className="row-between">
           <div>
             <h3 className="card-title-primary">Extended Writable Registers</h3>
-            <p className="card-subtitle">Дополнительные RW-регистры словаря для данного прибора</p>
+            <p className="card-subtitle">Дополнительные RW-регистры словаря</p>
           </div>
           <button
             type="button"
@@ -374,6 +463,8 @@ export function ComponentControlView({
         {showAdvancedRw && (
           <div className="stack-list">
             <input
+              id="rw-search-input"
+              name="rwSearch"
               className="input"
               type="search"
               placeholder="Поиск по названию или ERD..."
@@ -410,7 +501,7 @@ export function ComponentControlView({
                               key={valKey}
                               type="button"
                               className="btn btn-sm"
-                              disabled={!linkConnected}
+                              disabled={txBlocked}
                               onClick={() =>
                                 onRequestWrite({
                                   erd: entry.id,
@@ -428,6 +519,8 @@ export function ComponentControlView({
                   ) : (
                     <div className="row-wrap">
                       <input
+                        id={`hex-input-${entry.id}`}
+                        name={`hex-${entry.id}`}
                         className="input mono input-grow"
                         aria-label={`Hex ${entry.id}`}
                         value={hexDraft}
@@ -438,7 +531,7 @@ export function ComponentControlView({
                       <button
                         type="button"
                         className="btn btn-sm btn-amber"
-                        disabled={!linkConnected}
+                        disabled={txBlocked}
                         onClick={() =>
                           onRequestWrite({
                             erd: entry.id,

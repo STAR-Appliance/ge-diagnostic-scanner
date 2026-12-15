@@ -26,7 +26,11 @@ import {
   type BleConnectOptions,
   type TransportMode,
 } from './services/bleTransport';
-import { isServiceModeActive } from './services/componentProfiles';
+import {
+  detectDryerFuelType,
+  isServiceModeActive,
+  type DryerFuelType,
+} from './services/componentProfiles';
 import { decodeErdPayload, erdCatalog, getErdEntry, normalizeErdId } from './services/erdDecoder';
 import {
   buildDeepDiscoveryErdList,
@@ -97,11 +101,49 @@ const DEFAULT_STATUS: ScannerStatus = {
 
 const sleepMs = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
 
+const LOCAL_ONLY_CMDS = new Set(['sniff', 'status', 'ping', 'mode']);
+
+function formatTimestampMs(): string {
+  const d = new Date();
+  const hh = d.getHours().toString().padStart(2, '0');
+  const mm = d.getMinutes().toString().padStart(2, '0');
+  const ss = d.getSeconds().toString().padStart(2, '0');
+  const ms = d.getMilliseconds().toString().padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function formatSnifferRawLine(bus: string, src: string, dst: string, hexRaw: string): string {
+  const hex = hexRaw.replace(/\s+/g, '').toUpperCase();
+  const cmdByte = hex.slice(0, 2);
+  let detail = cmdByte ? `CMD=0x${cmdByte}` : 'RAW';
+  if ((cmdByte === 'F0' || cmdByte === 'F1' || cmdByte === 'F2' || cmdByte === 'F5') && hex.length >= 8) {
+    const erdHex = `0x${hex.slice(4, 8)}`;
+    const cmdName =
+      cmdByte === 'F0'
+        ? 'ERD_RD'
+        : cmdByte === 'F1'
+          ? 'ERD_WR'
+          : cmdByte === 'F2'
+            ? 'ERD_SUB'
+            : 'ERD_PUB';
+    detail = `${cmdName}(0x${cmdByte}) ERD=${erdHex}`;
+  }
+  return `[${formatTimestampMs()}] ${bus || 'GEA'} ${src}->${dst} ${detail} HEX=${hex}`;
+}
+
 export function App(): React.ReactElement {
   const [screen, setScreen] = useState<ScreenKey>('home');
   const [transportMode, setTransportMode] = useState<TransportMode>('auto');
   const [showTechHex, setShowTechHex] = useState(false);
   const [confirmWrites, setConfirmWrites] = useState(false);
+
+  const [passiveSniffer, setPassiveSniffer] = useState(false);
+  const [snifferRecording, setSnifferRecording] = useState(false);
+  const [snifferLines, setSnifferLines] = useState<string[]>([]);
+  const passiveSnifferRef = useRef(false);
+  const snifferRecordingRef = useRef(false);
+
+  const [manualDryerFuel, setManualDryerFuel] = useState<DryerFuelType | null>(null);
 
   const [linkConnected, setLinkConnected] = useState(false);
   const [deviceName, setDeviceName] = useState('');
@@ -137,8 +179,13 @@ export function App(): React.ReactElement {
 
   const appendLog = (kind: LogMessage['kind'], text: string): void => {
     const id = logIdRef.current++;
-    const ts = new Date().toLocaleTimeString();
+    const ts = formatTimestampMs();
     setLogs((prev) => [{ id, ts, kind, text }, ...prev].slice(0, 220));
+  };
+
+  const appendSnifferLine = (line: string): void => {
+    if (!snifferRecordingRef.current) return;
+    setSnifferLines((prev) => [line, ...prev].slice(0, 500));
   };
 
   const transportRef = useRef<GeBleTransport | null>(null);
@@ -171,13 +218,18 @@ export function App(): React.ReactElement {
               t === 'erd' ? 'erd' : 'write_ok',
               `${erd} (${entry?.name ?? 'Unknown'}) = ${decoded.summary} [${hex}]`,
             );
+            appendSnifferLine(
+              `[${formatTimestampMs()}] RX ${src || '0x??'}->SCANNER ERD=${erd} HEX=${rawHex || hex}`,
+            );
           } else if (t === 'err') {
             appendLog('err', `${String(msg.op ?? 'op')} ${String(msg.erd ?? '')}: ${String(msg.msg ?? 'error')}`);
           } else if (t === 'raw') {
-            appendLog(
-              'raw',
-              `[${String(msg.bus ?? '')}] ${String(msg.src ?? '')} -> ${String(msg.dst ?? '')}: ${String(msg.hex ?? '')}`,
-            );
+            const bus = String(msg.bus ?? '');
+            const src = String(msg.src ?? '');
+            const dst = String(msg.dst ?? '');
+            const hex = String(msg.hex ?? '');
+            appendLog('raw', `[${bus}] ${src} -> ${dst}: ${hex}`);
+            appendSnifferLine(formatSnifferRawLine(bus, src, dst, hex));
           } else if (t === 'log') {
             appendLog('log', String(msg.msg ?? ''));
           }
@@ -205,6 +257,11 @@ export function App(): React.ReactElement {
   }
 
   const sendCmd = async (cmd: Record<string, unknown>): Promise<void> => {
+    const cmdName = String(cmd.cmd ?? '');
+    if (passiveSnifferRef.current && !LOCAL_ONLY_CMDS.has(cmdName)) {
+      showToast('Passive Sniffer активен: отправка на шину заблокирована');
+      return;
+    }
     setErrorMsg('');
     try {
       await transportRef.current!.sendCommand(cmd);
@@ -214,6 +271,10 @@ export function App(): React.ReactElement {
   };
 
   const pollErdListPaced = async (erds: string[], delayMs = 50, label = 'Опрос ERD'): Promise<void> => {
+    if (passiveSnifferRef.current) {
+      showToast('Passive Sniffer активен: опрос шины остановлен');
+      return;
+    }
     diagCancelRef.current = false;
     setDiagLabel(label);
     setDiagRunning(true);
@@ -221,7 +282,7 @@ export function App(): React.ReactElement {
     setDiagTotal(erds.length);
     try {
       for (let i = 0; i < erds.length; i++) {
-        if (diagCancelRef.current) break;
+        if (diagCancelRef.current || passiveSnifferRef.current) break;
         await transportRef.current!.sendCommand({ cmd: 'read', erd: erds[i] });
         setDiagDone(i + 1);
         await sleepMs(delayMs);
@@ -230,6 +291,65 @@ export function App(): React.ReactElement {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setDiagRunning(false);
+    }
+  };
+
+  const handleTogglePassiveSniffer = async (): Promise<void> => {
+    const next = !passiveSniffer;
+    passiveSnifferRef.current = next;
+    setPassiveSniffer(next);
+
+    if (next) {
+      diagCancelRef.current = true;
+      setDiagRunning(false);
+      setAutoPollLive(false);
+      snifferRecordingRef.current = true;
+      setSnifferRecording(true);
+      if (linkConnected) {
+        await sendCmd({ cmd: 'sniff', on: true });
+      }
+      showToast('Passive Sniffer ON: тихий режим (только RX)');
+    } else {
+      if (linkConnected) {
+        await sendCmd({ cmd: 'sniff', on: false });
+      }
+      showToast('Passive Sniffer выключен');
+    }
+  };
+
+  const handleStartSnifferRec = (): void => {
+    snifferRecordingRef.current = true;
+    setSnifferRecording(true);
+    if (linkConnected && !status.sniff) {
+      void sendCmd({ cmd: 'sniff', on: true });
+    }
+    showToast('Запись RX-лога запущена');
+  };
+
+  const handleStopSnifferRec = (): void => {
+    snifferRecordingRef.current = false;
+    setSnifferRecording(false);
+    showToast(`Запись остановлена (${snifferLines.length} кадров)`);
+  };
+
+  const handleCopySnifferLog = async (): Promise<void> => {
+    if (snifferLines.length === 0) return;
+    // Chronological order (oldest -> newest) for easy reading & sharing
+    const chronological = [...snifferLines].reverse().join('\n');
+    try {
+      await navigator.clipboard.writeText(chronological);
+      showToast(`Скопировано ${snifferLines.length} строк лога`);
+    } catch {
+      const blob = new Blob([chronological], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ge-sniffer-${Date.now()}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Сохранён файл лога .txt');
     }
   };
 
@@ -243,14 +363,20 @@ export function App(): React.ReactElement {
       setLinkConnected(true);
       appendLog('log', `Подключено к ${name}`);
       await transportRef.current!.sendCommand({ cmd: 'status' });
-      await sleepMs(60);
-      await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x0008' });
-      await sleepMs(60);
-      await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x0001' });
-      await sleepMs(60);
-      await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x0002' });
-      await sleepMs(60);
-      await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x2003' });
+      if (passiveSnifferRef.current) {
+        await sleepMs(60);
+        await transportRef.current!.sendCommand({ cmd: 'sniff', on: true });
+        appendLog('log', 'Passive Sniffer активен — начальный опрос шины пропущен');
+      } else {
+        await sleepMs(60);
+        await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x0008' });
+        await sleepMs(60);
+        await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x0001' });
+        await sleepMs(60);
+        await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x0002' });
+        await sleepMs(60);
+        await transportRef.current!.sendCommand({ cmd: 'read', erd: '0x2003' });
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -285,6 +411,11 @@ export function App(): React.ReactElement {
     () => classifyApplianceCategory(typeRec?.hex, typeRec?.decodedSummary),
     [typeRec],
   );
+  const autoDryerFuel = useMemo(
+    () => detectDryerFuelType(cleanModel, liveErds),
+    [cleanModel, liveErds],
+  );
+  const effectiveDryerFuel: DryerFuelType = manualDryerFuel ?? autoDryerFuel;
   const serialDom = useMemo(
     () => (cleanSerial ? decodeGeSerialDate(cleanSerial) : null),
     [cleanSerial],
@@ -361,7 +492,7 @@ export function App(): React.ReactElement {
   );
 
   useEffect(() => {
-    if (!autoPollLive || !linkConnected || screen !== 'live' || diagRunning) {
+    if (!autoPollLive || !linkConnected || screen !== 'live' || diagRunning || passiveSniffer) {
       return;
     }
     const ids = livePollIdsKey ? livePollIdsKey.split(',') : [];
@@ -371,7 +502,7 @@ export function App(): React.ReactElement {
     const runSweep = async (): Promise<void> => {
       while (!cancelled) {
         for (const erd of ids) {
-          if (cancelled) break;
+          if (cancelled || passiveSnifferRef.current) break;
           try {
             await transportRef.current?.sendCommand({ cmd: 'read', erd });
           } catch {
@@ -388,10 +519,14 @@ export function App(): React.ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [autoPollLive, linkConnected, screen, diagRunning, livePollIdsKey]);
+  }, [autoPollLive, linkConnected, screen, diagRunning, passiveSniffer, livePollIdsKey]);
 
   const executeWriteWithFeedback = async (req: WriteRequestPayload): Promise<void> => {
     setPendingWrite(null);
+    if (passiveSnifferRef.current) {
+      showToast('Passive Sniffer активен: запись заблокирована');
+      return;
+    }
     setErrorMsg('');
     const erd = normalizeErdId(req.erd);
     const cleanHex = req.hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
@@ -714,9 +849,18 @@ export function App(): React.ReactElement {
                   <button
                     type="button"
                     className="btn btn-primary btn-full"
+                    disabled={passiveSniffer}
                     onClick={() => void handleFullDiagnostics()}
                   >
-                    Полная диагностика ({getApplianceLabelEn(applianceCategory)})
+                    {passiveSniffer
+                      ? 'Passive Sniffer активен (TX заблокирован)'
+                      : `Полная диагностика (${
+                          applianceCategory === 'dryer'
+                            ? effectiveDryerFuel === 'gas'
+                              ? 'Gas Dryer'
+                              : 'Electric Dryer'
+                            : getApplianceLabelEn(applianceCategory)
+                        })`}
                   </button>
                 </div>
               )}
@@ -733,7 +877,13 @@ export function App(): React.ReactElement {
                     <h2 className="card-title-primary">Current Appliance</h2>
                     <p className="card-subtitle">
                       {typeRec
-                        ? `${getApplianceLabelEn(applianceCategory)} · ${getApplianceLabelRu(applianceCategory)}`
+                        ? `${
+                            applianceCategory === 'dryer'
+                              ? effectiveDryerFuel === 'gas'
+                                ? 'Gas Dryer'
+                                : 'Electric Dryer'
+                              : getApplianceLabelEn(applianceCategory)
+                          } · ${getApplianceLabelRu(applianceCategory)}`
                         : 'Ожидание ответа от прибора'}
                     </p>
                   </div>
@@ -742,7 +892,7 @@ export function App(): React.ReactElement {
                   type="button"
                   className="icon-btn"
                   aria-label="Обновить паспорт прибора"
-                  disabled={!linkConnected || diagRunning}
+                  disabled={!linkConnected || diagRunning || passiveSniffer}
                   onClick={() =>
                     void pollErdListPaced(
                       getPassportErdsForCategory(applianceCategory),
@@ -886,11 +1036,14 @@ export function App(): React.ReactElement {
                 className="feature-tile feature-tile-misc"
                 onClick={() => setScreen('raw')}
               >
+                {passiveSniffer && <span className="tile-badge tile-badge-amber">RX</span>}
                 <span className="tile-icon tile-icon-muted">
                   <TerminalIcon />
                 </span>
                 <div className="tile-title-sm">Raw &amp; Sniffer</div>
-                <div className="tile-sub">{Object.keys(liveErds).length} ERD</div>
+                <div className="tile-sub">
+                  {passiveSniffer ? `${snifferLines.length} RX` : `${Object.keys(liveErds).length} ERD`}
+                </div>
               </button>
             </section>
           </>
@@ -1012,7 +1165,7 @@ export function App(): React.ReactElement {
                 </div>
                 <IosSwitch
                   checked={autoPollLive}
-                  disabled={!linkConnected || liveSensorList.length === 0 || diagRunning}
+                  disabled={!linkConnected || liveSensorList.length === 0 || diagRunning || passiveSniffer}
                   tone="green"
                   label="Live Auto-Poll 1.5s"
                   onToggle={() => setAutoPollLive((v) => !v)}
@@ -1023,7 +1176,7 @@ export function App(): React.ReactElement {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={!linkConnected || diagRunning}
+                  disabled={!linkConnected || diagRunning || passiveSniffer}
                   onClick={() => {
                     if (liveSensorList.length > 0) {
                       void pollErdListPaced(
@@ -1092,17 +1245,20 @@ export function App(): React.ReactElement {
         {screen === 'controls' && (
           <ComponentControlView
             applianceCategory={applianceCategory}
+            dryerFuel={effectiveDryerFuel}
+            dryerFuelAutoDetected={manualDryerFuel === null}
+            onSelectDryerFuel={(fuel) => setManualDryerFuel(fuel)}
             linkConnected={linkConnected}
+            passiveSniffer={passiveSniffer}
             diagRunning={diagRunning}
             liveErds={liveErds}
             showTechHex={showTechHex}
-            confirmWrites={confirmWrites}
             pendingWrite={pendingWrite}
-            onToggleConfirmWrites={() => setConfirmWrites((v) => !v)}
             onRequestWrite={handleRequestWrite}
             onConfirmWrite={(req) => void executeWriteWithFeedback(req)}
             onCancelWrite={() => setPendingWrite(null)}
             onReadErds={(erds, label) => void pollErdListPaced(erds, 55, `Чтение ${label}`)}
+            onOpenSniffer={() => setScreen('raw')}
           />
         )}
 
@@ -1321,12 +1477,20 @@ export function App(): React.ReactElement {
         {screen === 'raw' && (
           <RawSnifferView
             linkConnected={linkConnected}
+            passiveSniffer={passiveSniffer}
+            snifferRecording={snifferRecording}
+            snifferLines={snifferLines}
             diagRunning={diagRunning}
             diagDone={diagDone}
             diagTotal={diagTotal}
             status={status}
             liveErds={liveErds}
             logs={logs}
+            onTogglePassiveSniffer={() => void handleTogglePassiveSniffer()}
+            onStartSnifferRec={handleStartSnifferRec}
+            onStopSnifferRec={handleStopSnifferRec}
+            onClearSnifferRec={() => setSnifferLines([])}
+            onCopySnifferLog={() => void handleCopySnifferLog()}
             onSendCmd={(cmd) => void sendCmd(cmd)}
             onDeepDiscovery={() => void handleDeepDiscovery()}
             onStopDiag={() => {
