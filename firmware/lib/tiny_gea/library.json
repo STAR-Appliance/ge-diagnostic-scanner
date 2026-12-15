@@ -1,0 +1,9 @@
+{
+  "name": "tiny_gea",
+  "version": "3.0.4",
+  "description": "Vendored tiny-gea-api and tiny HAL for GEA2/GEA3",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}

@@ -1,0 +1,14 @@
+# External reference clones (large third-party repos)
+references/
+
+# Node & build artifacts
+app/node_modules/
+app/dist/
+
+# PlatformIO build & library caches
+firmware/.pio/
+firmware/data/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

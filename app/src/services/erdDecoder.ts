@@ -1,0 +1,149 @@
+import rawCatalog from '../data/erd_catalog.json';
+import type { DecodedField, ErdCatalog, ErdEntry } from '../types/erd';
+
+export const erdCatalog: ErdCatalog = rawCatalog as unknown as ErdCatalog;
+
+export function normalizeErdId(input: string): string {
+  const cleaned = input.trim().toLowerCase().replace(/^0x/, '');
+  const parsed = Number.parseInt(cleaned, 16);
+  if (Number.isNaN(parsed)) return input.trim().toUpperCase();
+  return `0x${parsed.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+export function getErdEntry(erdId: string): ErdEntry | undefined {
+  return erdCatalog.erds[normalizeErdId(erdId)];
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.replace(/^0x/i, '').replace(/\s+/g, '');
+  if (clean.length === 0 || clean.length % 2 !== 0) return new Uint8Array(0);
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function readBigEndianInt(bytes: Uint8Array, offset: number, size: number, signed: boolean): number {
+  let val = 0;
+  const end = Math.min(bytes.length, offset + size);
+  for (let i = offset; i < end; i++) {
+    val = val * 256 + bytes[i];
+  }
+  if (signed && size > 0 && end > offset) {
+    const bitWidth = (end - offset) * 8;
+    const signBit = 2 ** (bitWidth - 1);
+    if (val >= signBit) {
+      val -= 2 ** bitWidth;
+    }
+  }
+  return val;
+}
+
+function decodeAscii(bytes: Uint8Array, offset: number, size: number): string {
+  const slice = bytes.slice(offset, offset + size);
+  let out = '';
+  for (let i = 0; i < slice.length; i++) {
+    const b = slice[i];
+    if (b === 0) break;
+    if (b >= 32 && b <= 126) {
+      out += String.fromCharCode(b);
+    }
+  }
+  return out.trim();
+}
+
+export function decodeErdPayload(erdId: string, hex: string): { summary: string; fields: DecodedField[] } {
+  const entry = getErdEntry(erdId);
+  const bytes = hexToBytes(hex);
+  const trimmedHex = hex.replace(/^0x/i, '').toUpperCase().replace(/(00)+$/g, '') || '00';
+  if (bytes.length === 0) {
+    return { summary: '(empty)', fields: [] };
+  }
+
+  if (!entry || entry.fields.length === 0) {
+    // Heuristic: printable ASCII check
+    const ascii = decodeAscii(bytes, 0, bytes.length);
+    if (ascii.length >= 3 && ascii.length === bytes.filter((b) => b !== 0).length) {
+      return {
+        summary: ascii,
+        fields: [{ label: entry?.name ?? 'ASCII', value: ascii }],
+      };
+    }
+    if (bytes.length === 1) {
+      return {
+        summary: `${bytes[0]} (0x${trimmedHex})`,
+        fields: [{ label: entry?.name ?? 'u8', value: `${bytes[0]}` }],
+      };
+    }
+    if (bytes.length === 2) {
+      const u16 = (bytes[0] << 8) | bytes[1];
+      return {
+        summary: `${u16} (0x${trimmedHex})`,
+        fields: [{ label: entry?.name ?? 'u16', value: `${u16}` }],
+      };
+    }
+    return { summary: `0x${trimmedHex}`, fields: [{ label: 'Raw Hex', value: `0x${trimmedHex}` }] };
+  }
+
+  const decoded: DecodedField[] = [];
+
+  for (const field of entry.fields) {
+    if (field.offset >= bytes.length) continue;
+    const fType = field.type.toLowerCase();
+    const size = Math.max(1, field.size || 1);
+
+    if (fType === 'string') {
+      const str = decodeAscii(bytes, field.offset, size);
+      decoded.push({ label: field.name, value: str || `0x${hex}` });
+      continue;
+    }
+
+    if (fType === 'bool' || fType === 'boolean') {
+      const v = bytes[field.offset] !== 0;
+      decoded.push({ label: field.name, value: v ? 'ON / Active' : 'OFF' });
+      continue;
+    }
+
+    const isSigned = fType.startsWith('i');
+    const numVal = readBigEndianInt(bytes, field.offset, size, isSigned);
+
+    if (fType === 'enum' && field.values) {
+      const mapped = field.values[String(numVal)];
+      decoded.push({
+        label: field.name,
+        value: mapped ? `${mapped} (${numVal})` : `${numVal}`,
+        unit: field.unit,
+      });
+      continue;
+    }
+
+    if (fType === 'bitfield' && field.values) {
+      const activeBits: string[] = [];
+      for (const [bitKey, bitLabel] of Object.entries(field.values)) {
+        const bitIdx = Number.parseInt(bitKey, 10);
+        if (bitLabel && !Number.isNaN(bitIdx) && (numVal & (1 << bitIdx)) !== 0) {
+          activeBits.push(bitLabel);
+        }
+      }
+      decoded.push({
+        label: field.name,
+        value: activeBits.length > 0 ? activeBits.join(', ') : `None (${numVal})`,
+      });
+      continue;
+    }
+
+    decoded.push({
+      label: field.name,
+      value: `${numVal}`,
+      unit: field.unit,
+    });
+  }
+
+  const summary =
+    decoded.length > 0
+      ? decoded.map((d) => `${d.label}: ${d.value}${d.unit ? ` ${d.unit}` : ''}`).join(' | ')
+      : `0x${hex}`;
+
+  return { summary, fields: decoded };
+}
