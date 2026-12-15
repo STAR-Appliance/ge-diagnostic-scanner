@@ -53,6 +53,51 @@ function decodeAscii(bytes: Uint8Array, offset: number, size: number): string {
   return out.trim();
 }
 
+function formatScaledNumericField(fieldName: string, numVal: number, unit?: string): { value: string; unit?: string } {
+  const low = fieldName.toLowerCase();
+  if (low.includes('fahrenheit x 100') || low.includes('degreesfx100')) {
+    const f = numVal / 100;
+    const c = ((f - 32) * 5) / 9;
+    return { value: `${f.toFixed(1)} °F (${c.toFixed(1)} °C)` };
+  }
+  if (low.includes('fahrenheit x 10') || low.includes('degreesfx10')) {
+    const f = numVal / 10;
+    const c = ((f - 32) * 5) / 9;
+    return { value: `${f.toFixed(1)} °F (${c.toFixed(1)} °C)` };
+  }
+  if (low.includes('kelvin x 32')) {
+    const k = numVal / 32;
+    const c = k - 273.15;
+    const f = (c * 9) / 5 + 32;
+    return { value: `${f.toFixed(1)} °F (${c.toFixed(1)} °C)` };
+  }
+  if (low.includes('(kelvin)')) {
+    const c = numVal - 273.15;
+    const f = (c * 9) / 5 + 32;
+    return { value: `${f.toFixed(1)} °F (${c.toFixed(1)} °C)` };
+  }
+  if (low.includes('(fahrenheit)') && !unit) {
+    return { value: `${numVal}`, unit: '°F' };
+  }
+  if (low.includes('inches of water x 1000')) {
+    return { value: `${(numVal / 1000).toFixed(2)}`, unit: 'inH₂O' };
+  }
+  if (low.includes('(rpm)') && !unit) {
+    return { value: `${numVal}`, unit: 'RPM' };
+  }
+  if (low.includes('(seconds)') && numVal >= 60) {
+    const hrs = Math.floor(numVal / 3600);
+    const mins = Math.floor((numVal % 3600) / 60);
+    const secs = numVal % 60;
+    const formatted =
+      hrs > 0
+        ? `${hrs}ч ${mins.toString().padStart(2, '0')}м`
+        : `${mins}:${secs.toString().padStart(2, '0')}`;
+    return { value: formatted };
+  }
+  return { value: `${numVal}`, unit };
+}
+
 export function decodeErdPayload(erdId: string, hex: string): { summary: string; fields: DecodedField[] } {
   const entry = getErdEntry(erdId);
   const bytes = hexToBytes(hex);
@@ -153,7 +198,7 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
       const mapped = field.values[String(numVal)];
       decoded.push({
         label: field.name,
-        value: mapped ? `${mapped} (${numVal})` : `${numVal}`,
+        value: mapped ?? `${numVal}`,
         unit: field.unit,
       });
       continue;
@@ -169,15 +214,16 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
       }
       decoded.push({
         label: field.name,
-        value: activeBits.length > 0 ? activeBits.join(', ') : `None (${numVal})`,
+        value: activeBits.length > 0 ? activeBits.join(', ') : 'None',
       });
       continue;
     }
 
+    const scaled = formatScaledNumericField(field.name, numVal, field.unit);
     decoded.push({
       label: field.name,
-      value: `${numVal}`,
-      unit: field.unit,
+      value: scaled.value,
+      unit: scaled.unit,
     });
   }
 

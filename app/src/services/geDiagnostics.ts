@@ -1,14 +1,16 @@
 import { erdCatalog, getErdEntry } from './erdDecoder';
-import type { ErdEntry } from '../types/erd';
+import type { ErdEntry, LiveErdRecord } from '../types/erd';
 
-export type ApplianceCategory = 'dryer' | 'washer' | 'refrigerator' | 'other';
+export type ApplianceCategory = 'dryer' | 'washer' | 'refrigerator' | 'dishwasher' | 'cooking' | 'other';
 export type LiveSectionKey = 'cycle' | 'temp' | 'actuators' | 'options' | 'counters';
 
 export interface SerialDomInfo {
+  monthIndex: number;
   monthName: string;
   year: number;
   altYear: number;
   ageLabel: string;
+  daysSince: number;
   code: string;
 }
 
@@ -77,11 +79,16 @@ export function decodeGeSerialDate(serial: string): SerialDomInfo | null {
     ageLabel = `~${totalMonths} мес.`;
   }
 
+  const manufactureDate = new Date(bestYear, monthInfo.index - 1, 15);
+  const diffDays = Math.max(0, Math.round((now.getTime() - manufactureDate.getTime()) / (1000 * 60 * 60 * 24)));
+
   return {
+    monthIndex: monthInfo.index,
     monthName: monthInfo.name,
     year: bestYear,
     altYear,
     ageLabel,
+    daysSince: diffDays,
     code: `${mChar}${yChar}`,
   };
 }
@@ -93,11 +100,19 @@ export function classifyApplianceCategory(hexType?: string, decodedSummary?: str
     if (num === 1) return 'dryer';
     if (num === 2 || num === 23 || num === 46) return 'washer';
     if (num === 3 || num === 24 || num === 25 || num === 48) return 'refrigerator';
+    if (num === 6) return 'dishwasher';
+    if (num === 4 || num === 5 || num === 7 || num === 8 || num === 9 || num === 11 || num === 12 || num === 13) {
+      return 'cooking';
+    }
   }
   const low = (decodedSummary ?? '').toLowerCase();
   if (low.includes('dryer')) return 'dryer';
   if (low.includes('washer') || low.includes('laundry')) return 'washer';
   if (low.includes('refrigerator') || low.includes('freezer')) return 'refrigerator';
+  if (low.includes('dishwasher')) return 'dishwasher';
+  if (low.includes('oven') || low.includes('range') || low.includes('cooktop') || low.includes('microwave')) {
+    return 'cooking';
+  }
   return 'other';
 }
 
@@ -109,8 +124,29 @@ export function getApplianceLabelRu(cat: ApplianceCategory): string {
       return 'Стиральная машина';
     case 'refrigerator':
       return 'Холодильник';
+    case 'dishwasher':
+      return 'Посудомоечная машина';
+    case 'cooking':
+      return 'Плита / Духовка';
     default:
-      return 'Не определён';
+      return 'Прибор GE';
+  }
+}
+
+export function getApplianceLabelEn(cat: ApplianceCategory): string {
+  switch (cat) {
+    case 'dryer':
+      return 'Dryer';
+    case 'washer':
+      return 'Washer';
+    case 'refrigerator':
+      return 'Refrigerator';
+    case 'dishwasher':
+      return 'Dishwasher';
+    case 'cooking':
+      return 'Range / Oven';
+    default:
+      return 'Appliance';
   }
 }
 
@@ -305,9 +341,18 @@ const STATIC_PASSPORT_SET = new Set<string>([
   '0x1158', '0x1159', '0x115A', '0x115B', '0x115C', '0x115D',
 ]);
 
+const ALWAYS_LIVE_SENSOR_IDS = new Set<string>([
+  '0x1004', '0x1016', '0x1025', '0x1026', '0x105C', '0x105D', '0x1078',
+  '0x120E', '0x120F', '0x125B', '0x125C', '0x125D', '0x1267',
+  '0x2000', '0x2001', '0x2002', '0x2003', '0x2007', '0x200A', '0x200C', '0x200E',
+  '0x2010', '0x2012', '0x2013', '0x2026', '0x202B', '0x202C', '0x202D',
+  '0x2042', '0x2043', '0x204D', '0x2050', '0x2053', '0x2163', '0x217C',
+]);
+
 export function isRealtimeSensorErd(erdId: string, entry?: ErdEntry): boolean {
   const norm = erdId.toUpperCase().replace(/^0X/, '0x');
   if (STATIC_PASSPORT_SET.has(norm)) return false;
+  if (ALWAYS_LIVE_SENSOR_IDS.has(norm)) return true;
 
   const meta = entry ?? getErdEntry(norm);
   if (!meta) return false;
@@ -315,12 +360,16 @@ export function isRealtimeSensorErd(erdId: string, entry?: ErdEntry): boolean {
   const name = meta.name.toLowerCase();
   const hay = `${name} ${(meta.symbol ?? '').toLowerCase()} ${meta.desc.toLowerCase()}`;
 
-  // Filter out service stubs, allowables tables, write-only requests, pricing, and BLE stream internals
+  // Strict exclusion of allowables, requests, sheet configs, mycycle tables, pricing, BLE internals
   if (
     hay.includes('allowable') ||
     hay.includes('request') ||
     hay.includes('pricing') ||
     hay.includes('configuration') ||
+    hay.includes('dryer sheet') ||
+    hay.includes('mycycle') ||
+    hay.includes('my cycle') ||
+    hay.includes('usage profile') ||
     hay.includes('push notification') ||
     hay.includes('supported notification') ||
     hay.includes('available ') ||
@@ -332,18 +381,15 @@ export function isRealtimeSensorErd(erdId: string, entry?: ErdEntry): boolean {
     hay.includes('reset ') ||
     hay.includes('clear ') ||
     hay.includes('commercial') ||
-    hay.includes('deprecated')
+    hay.includes('deprecated') ||
+    hay.includes('limit') ||
+    hay.includes('range data') ||
+    hay.includes('link data')
   ) {
     return false;
   }
 
-  // Always keep real operational counters, drum light selection, temperatures, cycles, door/lock, actuators
-  if (
-    norm === '0x2003' ||
-    norm === '0x200E' ||
-    norm === '0x217C' ||
-    meta.role === 'sensor'
-  ) {
+  if (meta.role === 'sensor') {
     return true;
   }
 
@@ -372,6 +418,117 @@ export function isRealtimeSensorErd(erdId: string, entry?: ErdEntry): boolean {
     hay.includes('hours') ||
     hay.includes('days')
   );
+}
+
+export function isLiveSensorRecord(rec: LiveErdRecord, entry?: ErdEntry): boolean {
+  if (!isRealtimeSensorErd(rec.erd, entry)) return false;
+  const valLow = rec.decodedSummary.trim().toLowerCase();
+  if (
+    valLow === '' ||
+    valLow === '(empty)' ||
+    valLow === 'request processed' ||
+    valLow === 'not applicable' ||
+    valLow === 'not equipped' ||
+    valLow === 'feature unavailable' ||
+    valLow === 'not defined' ||
+    valLow.includes('request processed') ||
+    valLow.includes('not applicable')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface UsageStatsSummary {
+  daysInServiceLabel: string;
+  totalCyclesLabel: string;
+  cycleSourceErd: string | null;
+  usageRecords: Array<{ rec: LiveErdRecord; meta: ErdEntry | undefined }>;
+  firmwareRecords: Array<{ rec: LiveErdRecord; meta: ErdEntry | undefined }>;
+}
+
+export function extractUsageStats(
+  liveErds: Record<string, LiveErdRecord>,
+  dom: SerialDomInfo | null,
+): UsageStatsSummary {
+  let totalCyclesLabel = 'N/A (не передаётся платой)';
+  let cycleSourceErd: string | null = null;
+  let runtimeDaysFromBoard: number | null = null;
+
+  const usageRecords: Array<{ rec: LiveErdRecord; meta: ErdEntry | undefined }> = [];
+  const firmwareRecords: Array<{ rec: LiveErdRecord; meta: ErdEntry | undefined }> = [];
+
+  // Priority cycle count ERDs
+  const priorityCycleIds = ['0x2003', '0xE101', '0xE201', '0xE301', '0x12D0', '0x12D1'];
+  for (const id of priorityCycleIds) {
+    const rec = liveErds[id];
+    if (rec && rec.decodedSummary && !rec.decodedSummary.toLowerCase().includes('not')) {
+      totalCyclesLabel = rec.decodedSummary;
+      cycleSourceErd = id;
+      break;
+    }
+  }
+
+  for (const rec of Object.values(liveErds)) {
+    const meta = getErdEntry(rec.erd);
+    const hay = `${meta?.name ?? ''} ${meta?.symbol ?? ''}`.toLowerCase();
+
+    if (
+      STATIC_PASSPORT_SET.has(rec.erd) &&
+      rec.erd !== '0x0001' &&
+      rec.erd !== '0x0002' &&
+      rec.erd !== '0x0008'
+    ) {
+      firmwareRecords.push({ rec, meta });
+    }
+
+    if (
+      rec.erd === '0x2003' ||
+      rec.erd === '0x1101' ||
+      rec.erd === '0x1103' ||
+      rec.erd === '0x1104' ||
+      rec.erd === '0x1105' ||
+      hay.includes('count') ||
+      hay.includes('runtime') ||
+      hay.includes('run time') ||
+      hay.includes('hours') ||
+      hay.includes('days') ||
+      hay.includes('total') ||
+      hay.includes('cumulative')
+    ) {
+      if (!hay.includes('allowable') && !hay.includes('request')) {
+        usageRecords.push({ rec, meta });
+      }
+      if (!cycleSourceErd && hay.includes('cycle') && hay.includes('count')) {
+        totalCyclesLabel = rec.decodedSummary;
+        cycleSourceErd = rec.erd;
+      }
+      if (hay.includes('runtime') || hay.includes('run time')) {
+        const mins = Number.parseInt(rec.decodedSummary, 10);
+        if (!Number.isNaN(mins) && mins > 0) {
+          runtimeDaysFromBoard = Math.max(1, Math.round(mins / 1440));
+        }
+      }
+    }
+  }
+
+  usageRecords.sort((a, b) => Number.parseInt(a.rec.erd, 16) - Number.parseInt(b.rec.erd, 16));
+  firmwareRecords.sort((a, b) => Number.parseInt(a.rec.erd, 16) - Number.parseInt(b.rec.erd, 16));
+
+  let daysInServiceLabel = '—';
+  if (runtimeDaysFromBoard !== null) {
+    daysInServiceLabel = `${runtimeDaysFromBoard} дн. (с платы)`;
+  } else if (dom) {
+    daysInServiceLabel = `~${dom.daysSince} дн. (с DOM)`;
+  }
+
+  return {
+    daysInServiceLabel,
+    totalCyclesLabel,
+    cycleSourceErd,
+    usageRecords,
+    firmwareRecords,
+  };
 }
 
 export interface ControlPresetButton {

@@ -1,12 +1,12 @@
 {
-  "name": "GE SmartHQ Diagnostic Scanner",
-  "short_name": "GE Diag",
+  "name": "SmartHQ Service — GE Scanner",
+  "short_name": "SmartHQ",
   "description": "Offline BLE & Wi-Fi Diagnostic Tool for GE Appliances (GEA2 / GEA3)",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#090f1a",
-  "theme_color": "#090f1a",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "icons": [
     {
       "src": "./icon.svg",
