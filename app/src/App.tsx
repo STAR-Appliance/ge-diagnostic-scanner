@@ -35,6 +35,7 @@ import { decodeErdPayload, erdCatalog, getErdEntry, normalizeErdId } from './ser
 import {
   buildDeepDiscoveryErdList,
   buildDiagnosticsErdList,
+  BUS_ADDRESS_PRESETS,
   classifyApplianceCategory,
   decodeGeSerialDate,
   extractUsageStats,
@@ -1577,6 +1578,26 @@ export function App(): React.ReactElement {
                 >
                   GEA2
                 </button>
+              </div>
+            </div>
+
+            <div>
+              <div className="card-subtitle">Target Bus Node (dst)</div>
+              <div className="row-wrap">
+                {BUS_ADDRESS_PRESETS.map((preset) => (
+                  <button
+                    key={preset.addr}
+                    type="button"
+                    title={preset.hint}
+                    disabled={!linkConnected || passiveSniffer}
+                    className={`btn btn-sm ${
+                      status.dst.toUpperCase() === preset.addr.toUpperCase() ? 'btn-primary' : 'btn-ghost'
+                    }`}
+                    onClick={() => void sendCmd({ cmd: 'addr', dst: preset.addr })}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
             </div>
 

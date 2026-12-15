@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { getErdEntry } from '../services/erdDecoder';
+import { BUS_ADDRESS_PRESETS } from '../services/geDiagnostics';
 import type { LiveErdRecord, LogMessage, ScannerStatus } from '../types/erd';
 import { IosSwitch } from './IosSwitch';
 
@@ -229,6 +230,24 @@ export function RawSnifferView({
           >
             {status.sniff ? 'HW Sniff ON' : 'HW Sniff OFF'}
           </button>
+        </div>
+
+        <div className="row-wrap" aria-label="Быстрый выбор адреса шины">
+          {BUS_ADDRESS_PRESETS.map((preset) => (
+            <button
+              key={preset.addr}
+              type="button"
+              title={preset.hint}
+              disabled={txBlocked}
+              className={`btn btn-sm ${status.dst.toUpperCase() === preset.addr.toUpperCase() ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => {
+                setDstInput(preset.addr);
+                onSendCmd({ cmd: 'addr', dst: preset.addr });
+              }}
+            >
+              {preset.label}
+            </button>
+          ))}
         </div>
 
         <div className="row-wrap">

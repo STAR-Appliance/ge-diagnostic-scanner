@@ -184,16 +184,18 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
   {
     id: 'fridge_evap_fan',
     title: 'Evaporator Fan Motor',
-    subtitle: 'Вентилятор испарителя (BLDC)',
+    subtitle: 'Вентилятор испарителя FF (BLDC: состояние, Target/PWM, Actual RPM)',
     categories: ['refrigerator'],
     controlType: 'pending_probe',
     isProbe: true,
-    feedbackErds: ['0x1103', '0x1105', '0x105C'],
+    feedbackErds: ['0x142E', '0x1430', '0x142F', '0x1103', '0x105C'],
     metricErds: [
+      { erd: '0x142E', label: 'Fan State' },
+      { erd: '0x1430', label: 'Actual RPM' },
+      { erd: '0x142F', label: 'Target / PWM' },
       { erd: '0x105C', label: 'FF Temp' },
-      { erd: '0x105D', label: 'FZ Temp' },
     ],
-    probeErds: ['0x1103', '0x1105', '0x105C', '0x105D'],
+    probeErds: ['0x142E', '0x142F', '0x1430', '0x1103', '0x1105', '0x105C', '0x105D'],
     options: [],
   },
   {

@@ -257,11 +257,14 @@ export function buildDiagnosticsErdList(cat: ApplianceCategory): string[] {
 
   if (cat === 'dryer' || cat === 'washer') {
     addRange(0x2000, 0x22ff, 0x207f);
+    erdSet.add('0x234A');
+    erdSet.add('0x234B');
     if (cat === 'washer') {
       erdSet.add('0x3227');
     }
   } else if (cat === 'refrigerator') {
     addRange(0x1000, 0x12ff, 0x107f);
+    addRange(0x1400, 0x14ff, 0x1430);
   } else {
     // Unknown appliance: check common laundry + fridge core diagnostic ERDs
     addRange(0x2000, 0x207f, 0x204f);
@@ -344,9 +347,10 @@ const STATIC_PASSPORT_SET = new Set<string>([
 const ALWAYS_LIVE_SENSOR_IDS = new Set<string>([
   '0x1004', '0x1016', '0x1025', '0x1026', '0x105C', '0x105D', '0x1078',
   '0x120E', '0x120F', '0x125B', '0x125C', '0x125D', '0x1267',
+  '0x140D', '0x140E', '0x142E', '0x142F', '0x1430', '0x14C5',
   '0x2000', '0x2001', '0x2002', '0x2003', '0x2007', '0x200A', '0x200C', '0x200E',
   '0x2010', '0x2012', '0x2013', '0x2026', '0x202B', '0x202C', '0x202D',
-  '0x2042', '0x2043', '0x204D', '0x2050', '0x2053', '0x2163', '0x217C',
+  '0x2042', '0x2043', '0x204D', '0x2050', '0x2053', '0x2163', '0x217C', '0x234B',
 ]);
 
 export function isRealtimeSensorErd(erdId: string, entry?: ErdEntry): boolean {
@@ -459,11 +463,11 @@ export function extractUsageStats(
   const firmwareRecords: Array<{ rec: LiveErdRecord; meta: ErdEntry | undefined }> = [];
 
   // Priority cycle count ERDs
-  const priorityCycleIds = ['0x2003', '0xE101', '0xE201', '0xE301', '0x12D0', '0x12D1'];
+  const priorityCycleIds = ['0x2003', '0x234B', '0xE101', '0xE201', '0xE301', '0x12D0', '0x12D1'];
   for (const id of priorityCycleIds) {
     const rec = liveErds[id];
     if (rec && rec.decodedSummary && !rec.decodedSummary.toLowerCase().includes('not')) {
-      totalCyclesLabel = rec.decodedSummary;
+      totalCyclesLabel = id === '0x234B' ? `${rec.decodedSummary} (с Self Clean)` : rec.decodedSummary;
       cycleSourceErd = id;
       break;
     }
@@ -484,10 +488,14 @@ export function extractUsageStats(
 
     if (
       rec.erd === '0x2003' ||
+      rec.erd === '0x234B' ||
       rec.erd === '0x1101' ||
+      rec.erd === '0x1102' ||
       rec.erd === '0x1103' ||
       rec.erd === '0x1104' ||
       rec.erd === '0x1105' ||
+      rec.erd === '0x140D' ||
+      rec.erd === '0x140E' ||
       hay.includes('count') ||
       hay.includes('runtime') ||
       hay.includes('run time') ||
@@ -633,6 +641,23 @@ export function getCatalogWritableErds(cat: ApplianceCategory): ErdEntry[] {
   }
   return out.sort((a, b) => Number.parseInt(a.id, 16) - Number.parseInt(b.id, 16));
 }
+
+export interface BusAddressPreset {
+  addr: string;
+  label: string;
+  hint: string;
+}
+
+/** Verified GEA bus node addresses from esphome-gea/devices & ge-appliances-re */
+export const BUS_ADDRESS_PRESETS: BusAddressPreset[] = [
+  { addr: '0xFF', label: '0xFF Auto', hint: 'Broadcast / автопоиск' },
+  { addr: '0xC0', label: '0xC0 GEA3', hint: 'Стандартный GEA3 MC (стиралки/сушилки/духовки)' },
+  { addr: '0x24', label: '0x24 Dryer', hint: 'GEA2 сушилки Hawk (GFD48 / GTD72)' },
+  { addr: '0xF0', label: '0xF0 Fridge', hint: 'GEA2 холодильники French Door (GYE21)' },
+  { addr: '0x6F', label: '0x6F Alt', hint: 'Нестандартный узел шины GEA2/GEA3' },
+  { addr: '0x00', label: '0x00 MC', hint: 'Старые холодильники GEA2 Mainboard' },
+  { addr: '0x40', label: '0x40 DW', hint: 'GEA2 посудомойки (GDT695)' },
+];
 
 export function buildDeepDiscoveryErdList(): string[] {
   const list: string[] = [];

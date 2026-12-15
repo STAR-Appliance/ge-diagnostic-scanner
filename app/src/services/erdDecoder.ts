@@ -82,8 +82,16 @@ function formatScaledNumericField(fieldName: string, numVal: number, unit?: stri
   if (low.includes('inches of water x 1000')) {
     return { value: `${(numVal / 1000).toFixed(2)}`, unit: 'inH₂O' };
   }
-  if (low.includes('(rpm)') && !unit) {
+  if ((low.includes('(rpm)') || low.includes('actual rpm')) && !unit) {
     return { value: `${numVal}`, unit: 'RPM' };
+  }
+  if (low.includes('(minutes)') && !unit) {
+    if (numVal >= 1440) {
+      const days = Math.floor(numVal / 1440);
+      const hrs = Math.floor((numVal % 1440) / 60);
+      return { value: `${days} дн. ${hrs} ч (${numVal} мин)` };
+    }
+    return { value: `${numVal}`, unit: 'мин' };
   }
   if (low.includes('(seconds)') && numVal >= 60) {
     const hrs = Math.floor(numVal / 3600);

@@ -16,7 +16,12 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parent.parent
-ERD_DEF_PATH = ROOT / "references" / "esphome-gea" / "erd-definitions" / "appliance_api_erd_definitions.json"
+PUB_ERD_DEF_PATH = ROOT / "references" / "public-appliance-api-documentation" / "appliance_api_erd_definitions.json"
+ERD_DEF_PATH = (
+    PUB_ERD_DEF_PATH
+    if PUB_ERD_DEF_PATH.exists()
+    else ROOT / "references" / "esphome-gea" / "erd-definitions" / "appliance_api_erd_definitions.json"
+)
 GEHOME_CODES_PATH = ROOT / "references" / "gehome" / "gehomesdk" / "erd" / "erd_codes.py"
 GEHOME_VALUES_DIR = ROOT / "references" / "gehome" / "gehomesdk" / "erd" / "values"
 RE_LWO_ERD_PATH = ROOT / "references" / "ge-appliances-re" / "lcd-wall-oven" / "erd-definitions.json"
@@ -65,11 +70,11 @@ def classify_erd(erd_id: str, name: str, gehome_symbol: str = "") -> tuple[str, 
         role = "info"
 
     # Appliance group detection
-    if 0x1000 <= code_int <= 0x12FF and "wh_filter" not in low_name:
+    if (0x1000 <= code_int <= 0x12FF or 0x1400 <= code_int <= 0x14FF) and "wh_filter" not in low_name:
         group = "refrigerator"
     elif 0x6280 <= code_int <= 0x628F:
         group = "refrigerator"
-    elif 0x2000 <= code_int <= 0x22FF:
+    elif 0x2000 <= code_int <= 0x23FF and "commercial" not in low_name:
         if "dryer" in low_name or "dryness" in low_name or "tumble" in low_name or "vent" in low_name or "damp" in low_name:
             group = "dryer"
         elif "washer" in low_name or "wash" in low_name or "spin" in low_name or "rinse" in low_name or "soil" in low_name or "dispense" in low_name:
@@ -147,8 +152,17 @@ def humanize_re_name(raw_name: str) -> str:
 
 
 def build_re_documented_erds() -> list[dict]:
-    """Documented ERDs from references/ge-appliances-re appliance-interfaces/*.docx and erds.txt."""
+    """Documented ERDs from references/ge-appliances-re appliance-interfaces/*.docx and HA fridge.yaml."""
     return [
+        {
+            "id": "0x1000",
+            "name": "Filter Alert (Legacy)",
+            "group": "refrigerator",
+            "role": "fault",
+            "ops": ["read"],
+            "desc": "Bit 0 = Water Filter, Bit 1 = Odor Filter",
+            "fields": [{"name": "Filter Alert Flags", "type": "u8", "offset": 0, "size": 1}],
+        },
         {
             "id": "0x1001",
             "name": "Filter Expiration Status (Legacy)",
@@ -366,9 +380,10 @@ def main() -> None:
         "meta": {
             "total_erds": len(sorted_erds),
             "sources": [
-                "esphome-gea/erd-definitions/appliance_api_erd_definitions.json",
+                "geappliances/public-appliance-api-documentation (2026)",
                 "simbaja/gehome",
                 "doitaljosh/ge-appliances-re",
+                "geappliances/home-assistant-examples",
             ],
         },
         "erds": sorted_erds,
