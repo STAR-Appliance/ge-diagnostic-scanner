@@ -61,6 +61,40 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
     return { summary: '(empty)', fields: [] };
   }
 
+  // Dedicated GEA2 Service Error Codes bitmask (0x2004 from hawk/viper dryer specs)
+  if (normalizeErdId(erdId) === '0x2004' && bytes.length >= 4) {
+    const faults: string[] = [];
+    const b2 = bytes[2];
+    const b3 = bytes[3];
+    const b2Map: Array<[number, string]> = [
+      [0, 'Door/Drum Motor'],
+      [1, 'UI Flash CRC'],
+      [2, 'UI Watchdog Reset'],
+      [3, 'UI Assert'],
+    ];
+    const b3Map: Array<[number, string]> = [
+      [0, 'Inlet Thermistor Short'],
+      [1, 'Outlet Thermistor Short'],
+      [2, 'Inlet Thermistor Open'],
+      [3, 'Outlet Thermistor Open'],
+      [4, 'EEPROM Error'],
+      [5, 'Stuck Button'],
+      [6, 'Door Switch Open'],
+      [7, 'Door Brown Out'],
+    ];
+    for (const [bit, label] of b2Map) {
+      if ((b2 & (1 << bit)) !== 0) faults.push(label);
+    }
+    for (const [bit, label] of b3Map) {
+      if ((b3 & (1 << bit)) !== 0) faults.push(label);
+    }
+    const text = faults.length > 0 ? faults.join(', ') : 'Ошибок нет (0)';
+    return {
+      summary: text,
+      fields: [{ label: 'Service Error Codes', value: text }],
+    };
+  }
+
   if (!entry || entry.fields.length === 0) {
     // Heuristic: printable ASCII check
     const ascii = decodeAscii(bytes, 0, bytes.length);
@@ -83,6 +117,13 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
         fields: [{ label: entry?.name ?? 'u16', value: `${u16}` }],
       };
     }
+    if (bytes.length === 4) {
+      const u32 = ((bytes[0] << 24) >>> 0) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3];
+      return {
+        summary: `${u32} (0x${trimmedHex})`,
+        fields: [{ label: entry?.name ?? 'u32', value: `${u32}` }],
+      };
+    }
     return { summary: `0x${trimmedHex}`, fields: [{ label: 'Raw Hex', value: `0x${trimmedHex}` }] };
   }
 
@@ -95,7 +136,7 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
 
     if (fType === 'string') {
       const str = decodeAscii(bytes, field.offset, size);
-      decoded.push({ label: field.name, value: str || `0x${hex}` });
+      decoded.push({ label: field.name, value: str || `0x${trimmedHex}` });
       continue;
     }
 
@@ -141,9 +182,11 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
   }
 
   const summary =
-    decoded.length > 0
-      ? decoded.map((d) => `${d.label}: ${d.value}${d.unit ? ` ${d.unit}` : ''}`).join(' | ')
-      : `0x${hex}`;
+    decoded.length === 1
+      ? `${decoded[0].value}${decoded[0].unit ? ` ${decoded[0].unit}` : ''}`
+      : decoded.length > 1
+        ? decoded.map((d) => `${d.label}: ${d.value}${d.unit ? ` ${d.unit}` : ''}`).join(' | ')
+        : `0x${trimmedHex}`;
 
   return { summary, fields: decoded };
 }

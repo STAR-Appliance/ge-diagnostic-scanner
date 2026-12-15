@@ -4,6 +4,8 @@ Compile unified offline GE Appliance ERD catalog (erd_catalog.json)
 from:
   1) references/esphome-gea/erd-definitions/appliance_api_erd_definitions.json
   2) references/gehome/gehomesdk/erd/erd_codes.py (+ gehome values enums)
+  3) references/ge-appliances-re (lcd-wall-oven/erd-definitions.json,
+     appliance-interfaces/*.docx, gea2-wifi-module/erds.txt)
 """
 
 from __future__ import annotations
@@ -17,13 +19,14 @@ ROOT = Path(__file__).resolve().parent.parent
 ERD_DEF_PATH = ROOT / "references" / "esphome-gea" / "erd-definitions" / "appliance_api_erd_definitions.json"
 GEHOME_CODES_PATH = ROOT / "references" / "gehome" / "gehomesdk" / "erd" / "erd_codes.py"
 GEHOME_VALUES_DIR = ROOT / "references" / "gehome" / "gehomesdk" / "erd" / "values"
+RE_LWO_ERD_PATH = ROOT / "references" / "ge-appliances-re" / "lcd-wall-oven" / "erd-definitions.json"
 
 OUT_ROOT = ROOT / "erd_catalog.json"
 OUT_APP = ROOT / "app" / "src" / "data" / "erd_catalog.json"
 
 PASSPORT_IDS = {
-    "0x0001", "0x0002", "0x0008", "0x0035", "0x0039", "0x003A", "0x003B", "0x003C",
-    "0x0099", "0x0100", "0x0101", "0x0103", "0x0104", "0x0106", "0x0107",
+    "0x0001", "0x0002", "0x0008", "0x0031", "0x0035", "0x0039", "0x003A", "0x003B", "0x003C",
+    "0x007F", "0x008F", "0x0090", "0x0099", "0x0100", "0x0101", "0x0103", "0x0104", "0x0106", "0x0107",
     "0x101D", "0x1151", "0x1152", "0x1153", "0x1154", "0x1155", "0x1156", "0x1157",
     "0x1158", "0x1159", "0x115A", "0x115B", "0x115C", "0x115D",
 }
@@ -54,6 +57,7 @@ def classify_erd(erd_id: str, name: str, gehome_symbol: str = "") -> tuple[str, 
             "temp", "temperature", "thermistor", "rpm", "speed", "valve", "heater",
             "compressor", "door", "status", "state", "cycle", "time_remaining",
             "current", "humidity", "level", "tumble", "defrost", "fan", "evap",
+            "runtime", "run_time", "filter",
         )
     ):
         role = "sensor"
@@ -65,7 +69,7 @@ def classify_erd(erd_id: str, name: str, gehome_symbol: str = "") -> tuple[str, 
         group = "refrigerator"
     elif 0x6280 <= code_int <= 0x628F:
         group = "refrigerator"
-    elif 0x2000 <= code_int <= 0x21FF:
+    elif 0x2000 <= code_int <= 0x22FF:
         if "dryer" in low_name or "dryness" in low_name or "tumble" in low_name or "vent" in low_name or "damp" in low_name:
             group = "dryer"
         elif "washer" in low_name or "wash" in low_name or "spin" in low_name or "rinse" in low_name or "soil" in low_name or "dispense" in low_name:
@@ -74,11 +78,11 @@ def classify_erd(erd_id: str, name: str, gehome_symbol: str = "") -> tuple[str, 
             group = "laundry"
     elif erd_id == "0x3227":
         group = "washer"
-    elif 0x0000 <= code_int <= 0x01FF or 0xD005 <= code_int <= 0xD030:
+    elif 0x0000 <= code_int <= 0x01FF or 0xD005 <= code_int <= 0xD030 or 0xE010 <= code_int <= 0xE013:
         group = "common"
     elif 0x3000 <= code_int <= 0x36FF or 0xD000 <= code_int <= 0xD2FF:
         group = "dishwasher"
-    elif 0x5000 <= code_int <= 0x5FFF:
+    elif 0x5000 <= code_int <= 0x5FFF or 0xF000 <= code_int <= 0xF2FF or 0xE000 <= code_int <= 0xE3FF:
         group = "cooking"
     else:
         group = "other"
@@ -137,6 +141,110 @@ def humanize_symbol(sym: str) -> str:
     return s.replace("_", " ").title()
 
 
+def humanize_re_name(raw_name: str) -> str:
+    s = re.sub(r"^Erd_", "", raw_name).replace("_", " ")
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", s).strip()
+
+
+def build_re_documented_erds() -> list[dict]:
+    """Documented ERDs from references/ge-appliances-re appliance-interfaces/*.docx and erds.txt."""
+    return [
+        {
+            "id": "0x1001",
+            "name": "Filter Expiration Status (Legacy)",
+            "group": "refrigerator",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "Water filter calendar timer (x30min), % used, hours remaining, water usage timer, oz remaining",
+            "fields": [
+                {"name": "Water Filter Calendar Timer (x30min)", "type": "u16", "offset": 0, "size": 2},
+                {"name": "Water Filter Calendar % Used", "type": "u8", "offset": 2, "size": 1, "unit": "%"},
+                {"name": "Water Filter Time Remaining (Hours)", "type": "u16", "offset": 3, "size": 2, "unit": "h"},
+                {"name": "Water Usage Timer (oz x 100)", "type": "u32", "offset": 5, "size": 4},
+                {"name": "Water Filter Usage % Used", "type": "u8", "offset": 9, "size": 1, "unit": "%"},
+                {"name": "Water Filter Oz Remaining", "type": "u32", "offset": 10, "size": 4, "unit": "oz"},
+            ],
+        },
+        {
+            "id": "0x1002",
+            "name": "Command Features (Sabbath Mode Status Legacy)",
+            "group": "refrigerator",
+            "role": "info",
+            "ops": ["read"],
+            "desc": "Bit 0: Sabbath Mode Active/Inactive",
+            "fields": [{"name": "Sabbath Mode Bitmask", "type": "u8", "offset": 0, "size": 1}],
+        },
+        {
+            "id": "0x1003",
+            "name": "Temperature Alert",
+            "group": "refrigerator",
+            "role": "fault",
+            "ops": ["read"],
+            "desc": "Bit 0 = FF Above 50F, Bit 1 = FZ Above 20F",
+            "fields": [
+                {"name": "Temp Alert Flags (Bit0=FF>50F, Bit1=FZ>20F)", "type": "u8", "offset": 0, "size": 1}
+            ],
+        },
+        {
+            "id": "0x1008",
+            "name": "Odor Filter Expiration (Legacy)",
+            "group": "refrigerator",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "Odor filter calendar timer, % used, hours remaining",
+            "fields": [
+                {"name": "Odor Filter Calendar Timer", "type": "u16", "offset": 0, "size": 2},
+                {"name": "Odor Filter % Used", "type": "u8", "offset": 2, "size": 1, "unit": "%"},
+                {"name": "Odor Filter Hours Remaining", "type": "u16", "offset": 3, "size": 2, "unit": "h"},
+            ],
+        },
+        {
+            "id": "0x2003",
+            "name": "Cycle Count",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "Total number of cycles unit has run (hawk/viper dryer spec)",
+            "fields": [{"name": "Total Cycles", "type": "u16", "offset": 0, "size": 2}],
+        },
+        {
+            "id": "0x2004",
+            "name": "Service Error Codes (Bitmask)",
+            "group": "laundry",
+            "role": "fault",
+            "ops": ["read"],
+            "desc": "4-byte active fault bitmask: [2] Door/Drum/UI CRC/WDT/Assert, [3] Inlet/Outlet Thermistors, EEPROM, Stuck Button, Door Switch/Brownout",
+            "fields": [
+                {"name": "Reserved [0-1]", "type": "u16", "offset": 0, "size": 2},
+                {"name": "Byte 2 (B0=Motor/Door, B1=UI CRC, B2=UI WDT, B3=UI Assert)", "type": "u8", "offset": 2, "size": 1},
+                {"name": "Byte 3 (B0=InletShort, B1=OutShort, B2=InOpen, B3=OutOpen, B4=EEPROM, B5=StuckBtn, B6=DoorSw, B7=BrownOut)", "type": "u8", "offset": 3, "size": 1},
+            ],
+        },
+        {
+            "id": "0x2005",
+            "name": "Demand Response Overrides Allowed",
+            "group": "laundry",
+            "role": "control",
+            "ops": ["read", "write"],
+            "desc": "Can user override DSM mode (1/0)",
+            "fields": [
+                {"name": "Overrides Allowed", "type": "enum", "offset": 0, "size": 1, "values": {"0": "Disabled", "1": "Enabled"}}
+            ],
+        },
+        {
+            "id": "0x200F",
+            "name": "Critical Response (DSM)",
+            "group": "laundry",
+            "role": "control",
+            "ops": ["read", "write"],
+            "desc": "Critical response Enabled/Disabled (1/0)",
+            "fields": [
+                {"name": "Critical Response", "type": "enum", "offset": 0, "size": 1, "values": {"0": "Disabled", "1": "Enabled"}}
+            ],
+        },
+    ]
+
+
 def main() -> None:
     with ERD_DEF_PATH.open("r", encoding="utf-8") as f:
         raw_defs = json.load(f)
@@ -180,7 +288,63 @@ def main() -> None:
             "fields": fields,
         }
 
-    # Merge ERDs present in gehome but missing from appliance_api_erd_definitions.json
+    # Merge verified ERDs documented in ge-appliances-re DOCX specs
+    for doc_entry in build_re_documented_erds():
+        erd_id = norm_erd(doc_entry["id"])
+        if erd_id not in catalog_entries:
+            sym = gehome_codes.get(erd_id, "")
+            catalog_entries[erd_id] = {
+                "id": erd_id,
+                "name": doc_entry["name"],
+                "symbol": sym or None,
+                "group": doc_entry["group"],
+                "role": doc_entry["role"],
+                "ops": doc_entry["ops"],
+                "desc": f"{doc_entry['desc']} [ge-appliances-re]",
+                "fields": doc_entry["fields"],
+            }
+
+    # Merge missing ERDs from ge-appliances-re/lcd-wall-oven/erd-definitions.json
+    if RE_LWO_ERD_PATH.exists():
+        with RE_LWO_ERD_PATH.open("r", encoding="utf-8") as f:
+            lwo_defs = json.load(f)
+        lwo_list = lwo_defs if isinstance(lwo_defs, list) else lwo_defs.get("erds", [])
+        for entry in lwo_list:
+            raw_id = entry.get("id")
+            if not raw_id:
+                continue
+            erd_id = norm_erd(raw_id)
+            if erd_id in catalog_entries:
+                continue
+            raw_name = str(entry.get("name", erd_id)).strip()
+            name = humanize_re_name(raw_name)
+            sym = gehome_codes.get(erd_id, "")
+            group, role = classify_erd(erd_id, name, sym)
+            low_n = name.lower()
+            is_writable = any(k in low_n for k in ("request", "clear", "reset", "override", "desired"))
+            fields = []
+            for field in entry.get("data", []):
+                f_obj: dict = {
+                    "name": humanize_re_name(str(field.get("name", "Value"))),
+                    "type": field.get("type", "raw"),
+                    "offset": field.get("offset", 0),
+                    "size": field.get("size", 1),
+                }
+                if "values" in field and isinstance(field["values"], dict):
+                    f_obj["values"] = field["values"]
+                fields.append(f_obj)
+            catalog_entries[erd_id] = {
+                "id": erd_id,
+                "name": name,
+                "symbol": sym or None,
+                "group": group,
+                "role": role,
+                "ops": ["read", "write"] if is_writable else ["read"],
+                "desc": "Imported from ge-appliances-re/lcd-wall-oven",
+                "fields": fields,
+            }
+
+    # Merge ERDs present in gehome but missing from previous sources
     for erd_id, sym in gehome_codes.items():
         if erd_id not in catalog_entries:
             name = humanize_symbol(sym)
@@ -204,6 +368,7 @@ def main() -> None:
             "sources": [
                 "esphome-gea/erd-definitions/appliance_api_erd_definitions.json",
                 "simbaja/gehome",
+                "doitaljosh/ge-appliances-re",
             ],
         },
         "erds": sorted_erds,

@@ -8,13 +8,17 @@ import {
 } from './services/bleTransport';
 import { decodeErdPayload, erdCatalog, getErdEntry, normalizeErdId } from './services/erdDecoder';
 import {
+  buildDeepDiscoveryErdList,
   buildDiagnosticsErdList,
   classifyApplianceCategory,
+  CURATED_CONTROL_PRESETS,
   decodeGeSerialDate,
   getApplianceLabelRu,
+  getCatalogWritableErds,
   getFaultErdsForCategory,
   getLiveSection,
   getPassportErdsForCategory,
+  isRealtimeSensorErd,
   isUserSettingNotFault,
   LIVE_SECTION_LABELS,
   trimTrailingZerosHex,
@@ -22,7 +26,14 @@ import {
 } from './services/geDiagnostics';
 import type { LiveErdRecord, LogMessage, ScannerStatus } from './types/erd';
 
-type TabKey = 'passport' | 'faults' | 'live' | 'scanner';
+type TabKey = 'passport' | 'faults' | 'realtime' | 'controls' | 'live' | 'scanner';
+
+interface PendingWriteAction {
+  erd: string;
+  hex: string;
+  label: string;
+  readAfter: string[];
+}
 
 const SECTION_ORDER: LiveSectionKey[] = ['cycle', 'temp', 'actuators', 'options', 'counters'];
 
@@ -57,9 +68,16 @@ export function App(): React.ReactElement {
   const [logs, setLogs] = useState<LogMessage[]>([]);
 
   const [diagRunning, setDiagRunning] = useState(false);
+  const [diagLabel, setDiagLabel] = useState('Полная диагностика');
   const [diagDone, setDiagDone] = useState(0);
   const [diagTotal, setDiagTotal] = useState(0);
   const diagCancelRef = useRef(false);
+
+  const [autoPollRealtime, setAutoPollRealtime] = useState(false);
+  const [confirmWrites, setConfirmWrites] = useState(true);
+  const [pendingWrite, setPendingWrite] = useState<PendingWriteAction | null>(null);
+  const [controlsSearch, setControlsSearch] = useState('');
+  const [customRwHex, setCustomRwHex] = useState<Record<string, string>>({});
 
   const [liveSearch, setLiveSearch] = useState('');
   const [onlyNonZeroFaults, setOnlyNonZeroFaults] = useState(false);
@@ -97,6 +115,7 @@ export function App(): React.ReactElement {
                 erd,
                 src,
                 hex,
+                rawHex,
                 decodedSummary: decoded.summary,
                 decodedFields: decoded.fields,
                 updatedAt: Date.now(),
@@ -133,6 +152,7 @@ export function App(): React.ReactElement {
       onDisconnect: () => {
         diagCancelRef.current = true;
         setDiagRunning(false);
+        setAutoPollRealtime(false);
         setLinkConnected(false);
         setDeviceName('');
         appendLog('err', 'Соединение со сканером потеряно');
@@ -149,8 +169,9 @@ export function App(): React.ReactElement {
     }
   };
 
-  const pollErdListPaced = async (erds: string[], delayMs = 50): Promise<void> => {
+  const pollErdListPaced = async (erds: string[], delayMs = 50, label = 'Опрос ERD'): Promise<void> => {
     diagCancelRef.current = false;
+    setDiagLabel(label);
     setDiagRunning(true);
     setDiagDone(0);
     setDiagTotal(erds.length);
@@ -202,6 +223,7 @@ export function App(): React.ReactElement {
   const handleDisconnect = async (): Promise<void> => {
     diagCancelRef.current = true;
     setDiagRunning(false);
+    setAutoPollRealtime(false);
     await transportRef.current?.disconnect();
     setLinkConnected(false);
     setDeviceName('');
@@ -211,13 +233,16 @@ export function App(): React.ReactElement {
   const serialRec = liveErds['0x0002'];
   const typeRec = liveErds['0x0008'];
 
+  const cleanModelValue = modelRec?.decodedFields[0]?.value ?? modelRec?.decodedSummary ?? '';
+  const cleanSerialValue = serialRec?.decodedFields[0]?.value ?? serialRec?.decodedSummary ?? '';
+
   const applianceCategory = useMemo(
     () => classifyApplianceCategory(typeRec?.hex, typeRec?.decodedSummary),
     [typeRec],
   );
   const serialDom = useMemo(
-    () => (serialRec?.decodedSummary ? decodeGeSerialDate(serialRec.decodedSummary) : null),
-    [serialRec],
+    () => (cleanSerialValue ? decodeGeSerialDate(cleanSerialValue) : null),
+    [cleanSerialValue],
   );
 
   const handleFullDiagnostics = async (): Promise<void> => {
@@ -226,7 +251,156 @@ export function App(): React.ReactElement {
       'log',
       `Запуск полной диагностики (${getApplianceLabelRu(applianceCategory)}): ${erds.length} ERD`,
     );
-    await pollErdListPaced(erds, 50);
+    await pollErdListPaced(erds, 50, `Диагностика (${getApplianceLabelRu(applianceCategory)})`);
+  };
+
+  const handleDeepDiscovery = async (): Promise<void> => {
+    const erds = buildDeepDiscoveryErdList();
+    appendLog(
+      'log',
+      `Глубокий поиск скрытых ERD (0x0000–0x01FF, 0x2000–0x24FF, 0xF000–0xF200): ${erds.length} регистров`,
+    );
+    await pollErdListPaced(erds, 45, 'Глубокий поиск скрытых ERD');
+  };
+
+  const realtimeSensorRecords = useMemo(() => {
+    return Object.values(liveErds)
+      .filter((rec) => isRealtimeSensorErd(rec.erd, getErdEntry(rec.erd)))
+      .map((rec) => ({
+        rec,
+        meta: getErdEntry(rec.erd),
+        section: getLiveSection(rec.erd),
+      }))
+      .sort((a, b) => Number.parseInt(a.rec.erd, 16) - Number.parseInt(b.rec.erd, 16));
+  }, [liveErds]);
+
+  const realtimeErdIdsKey = useMemo(
+    () => realtimeSensorRecords.map((item) => item.rec.erd).join(','),
+    [realtimeSensorRecords],
+  );
+
+  useEffect(() => {
+    if (!autoPollRealtime || !linkConnected || tab !== 'realtime' || diagRunning) {
+      return;
+    }
+    const ids = realtimeErdIdsKey ? realtimeErdIdsKey.split(',') : [];
+    if (ids.length === 0) return;
+
+    let cancelled = false;
+    const runSweep = async (): Promise<void> => {
+      while (!cancelled) {
+        for (const erd of ids) {
+          if (cancelled) break;
+          try {
+            await transportRef.current?.sendCommand({ cmd: 'read', erd });
+          } catch {
+            // Connection errors handled by transport onDisconnect
+          }
+          await sleepMs(55);
+        }
+        if (!cancelled) {
+          await sleepMs(1500);
+        }
+      }
+    };
+    void runSweep();
+    return () => {
+      cancelled = true;
+    };
+  }, [autoPollRealtime, linkConnected, tab, diagRunning, realtimeErdIdsKey]);
+
+  const executeWriteWithFeedback = async (action: PendingWriteAction): Promise<void> => {
+    setPendingWrite(null);
+    setErrorMsg('');
+    const erd = normalizeErdId(action.erd);
+    const cleanHex = action.hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
+    try {
+      await transportRef.current!.sendCommand({ cmd: 'write', erd, hex: cleanHex });
+      appendLog('write_ok', `WRITE ${erd} <= ${cleanHex} (${action.label})`);
+      await sleepMs(140);
+      const feedbackList = Array.from(new Set([erd, ...action.readAfter.map(normalizeErdId)]));
+      for (const fbErd of feedbackList) {
+        await transportRef.current!.sendCommand({ cmd: 'read', erd: fbErd });
+        await sleepMs(60);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const requestWriteAction = (action: PendingWriteAction): void => {
+    if (confirmWrites) {
+      setPendingWrite(action);
+      return;
+    }
+    void executeWriteWithFeedback(action);
+  };
+
+  const downloadDump = (format: 'json' | 'txt'): void => {
+    const records = Object.values(liveErds).sort(
+      (a, b) => Number.parseInt(a.erd, 16) - Number.parseInt(b.erd, 16),
+    );
+    const modelSlug = (cleanModelValue || 'appliance').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+    let content = '';
+    let mime = 'text/plain;charset=utf-8';
+    if (format === 'json') {
+      mime = 'application/json;charset=utf-8';
+      content = JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          firmwareVersion: status.ver,
+          bus: status.bus !== 'NONE' ? status.bus : status.mode,
+          applianceCategory,
+          model: cleanModelValue || null,
+          serial: cleanSerialValue || null,
+          dom: serialDom,
+          totalRespondedErds: records.length,
+          erds: records.map((r) => {
+            const meta = getErdEntry(r.erd);
+            return {
+              erd: r.erd,
+              known: Boolean(meta),
+              name: meta?.name ?? 'Unknown ERD',
+              group: meta?.group ?? 'unknown',
+              role: meta?.role ?? 'unknown',
+              src: r.src,
+              hex: r.hex,
+              rawHex: r.rawHex,
+              decoded: r.decodedSummary,
+              fields: r.decodedFields,
+            };
+          }),
+        },
+        null,
+        2,
+      );
+    } else {
+      const lines: string[] = [
+        `GE SmartHQ Diag Export - ${new Date().toISOString()}`,
+        `Model: ${cleanModelValue || 'Unknown'} | Serial: ${cleanSerialValue || 'Unknown'} | Category: ${applianceCategory}`,
+        `Bus: ${status.bus !== 'NONE' ? status.bus : status.mode} | FW: ${status.ver} | Responded ERDs: ${records.length}`,
+        ''.padEnd(72, '='),
+      ];
+      for (const r of records) {
+        const meta = getErdEntry(r.erd);
+        const tag = meta ? meta.name : 'Unknown ERD';
+        lines.push(`${r.erd} | ${tag} | HEX=${r.hex} | ${r.decodedSummary}`);
+      }
+      content = lines.join('\n');
+    }
+
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ge-dump-${modelSlug}-${stamp}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    appendLog('log', `Экспортирован дамп (${format.toUpperCase()}): ${records.length} ERD`);
   };
 
   const passportRows = useMemo(() => {
@@ -278,6 +452,26 @@ export function App(): React.ReactElement {
     }
     return buckets;
   }, [liveErds, liveSearch]);
+
+  const writableCatalogErds = useMemo(() => {
+    const q = controlsSearch.trim().toLowerCase();
+    const list = getCatalogWritableErds(applianceCategory).filter((entry) => {
+      if (!q) return true;
+      return `${entry.id} ${entry.name} ${entry.desc}`.toLowerCase().includes(q);
+    });
+    // Sort responded ERDs first so connected capabilities appear at the top
+    return list.sort((a, b) => {
+      const aLive = liveErds[a.id] ? 0 : 1;
+      const bLive = liveErds[b.id] ? 0 : 1;
+      if (aLive !== bLive) return aLive - bLive;
+      return Number.parseInt(a.id, 16) - Number.parseInt(b.id, 16);
+    });
+  }, [applianceCategory, controlsSearch, liveErds]);
+
+  const unknownRespondedCount = useMemo(
+    () => Object.keys(liveErds).filter((id) => !getErdEntry(id)).length,
+    [liveErds],
+  );
 
   const activeKind = resolveTransportKind(transportMode);
   const diagPercent = diagTotal > 0 ? Math.round((diagDone / diagTotal) * 100) : 0;
@@ -421,7 +615,7 @@ export function App(): React.ReactElement {
                   diagCancelRef.current = true;
                 }}
               >
-                Остановить диагностику ({diagDone} / {diagTotal})
+                Остановить ({diagDone} / {diagTotal})
               </button>
             )}
 
@@ -429,7 +623,7 @@ export function App(): React.ReactElement {
               <div className="diag-progress">
                 <progress className="progress-native" max={Math.max(1, diagTotal)} value={diagDone} />
                 <div className="progress-text">
-                  <span>Опрос ERD с паузой 50 мс...</span>
+                  <span>{diagLabel}...</span>
                   <span>
                     {diagDone} / {diagTotal} ({diagPercent}%)
                   </span>
@@ -447,7 +641,7 @@ export function App(): React.ReactElement {
       <section className="hero-summary" aria-label="Карточка прибора">
         <div className="hero-summary-header">
           <div>
-            <h2 className="hero-model">{modelRec?.decodedSummary || 'Модель не считана'}</h2>
+            <h2 className="hero-model">{cleanModelValue || 'Модель не считана'}</h2>
             <p className="hero-subtitle">
               {typeRec ? `${getApplianceLabelRu(applianceCategory)} (${typeRec.decodedSummary})` : 'Тип прибора (0x0008): ожидание'}
             </p>
@@ -457,7 +651,7 @@ export function App(): React.ReactElement {
               type="button"
               className="btn btn-compact"
               disabled={diagRunning}
-              onClick={() => void pollErdListPaced(['0x0008', '0x0001', '0x0002'], 50)}
+              onClick={() => void pollErdListPaced(['0x0008', '0x0001', '0x0002'], 50, 'Обновление паспорта')}
             >
               Обновить
             </button>
@@ -467,15 +661,15 @@ export function App(): React.ReactElement {
         <div className="hero-meta-grid">
           <div className="mini-stat">
             <div className="mini-stat-label">Серийный номер (0x0002)</div>
-            <div className="mini-stat-value mono">{serialRec?.decodedSummary || '—'}</div>
+            <div className="mini-stat-value mono">{cleanSerialValue || '—'}</div>
           </div>
           <div className="mini-stat">
             <div className="mini-stat-label">Дата выпуска (DOM) и возраст</div>
             <div className="mini-stat-value">
               {serialDom
-                ? `${serialDom.monthName} ${serialDom.year} (${serialDom.ageLabel})`
-                : serialRec
-                  ? `Код: ${serialRec.decodedSummary.slice(0, 2)}`
+                ? `${serialDom.monthName} ${serialDom.year} / ${serialDom.altYear} (${serialDom.ageLabel})`
+                : cleanSerialValue
+                  ? `Код: ${cleanSerialValue.slice(0, 2)}`
                   : '—'}
             </div>
           </div>
@@ -499,10 +693,24 @@ export function App(): React.ReactElement {
         </button>
         <button
           type="button"
+          className={`tab-btn ${tab === 'realtime' ? 'tab-btn-active' : ''}`}
+          onClick={() => setTab('realtime')}
+        >
+          Датчики ({realtimeSensorRecords.length})
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${tab === 'controls' ? 'tab-btn-active' : ''}`}
+          onClick={() => setTab('controls')}
+        >
+          Управление
+        </button>
+        <button
+          type="button"
           className={`tab-btn ${tab === 'live' ? 'tab-btn-active' : ''}`}
           onClick={() => setTab('live')}
         >
-          Live ({Object.keys(liveErds).length})
+          Все ({Object.keys(liveErds).length})
         </button>
         <button
           type="button"
@@ -616,6 +824,288 @@ export function App(): React.ReactElement {
           </section>
         )}
 
+        {tab === 'realtime' && (
+          <section className="card">
+            <div className="topbar-row">
+              <h2>Датчики (Realtime)</h2>
+              <button
+                type="button"
+                className={`btn btn-compact ${autoPollRealtime ? 'btn-success' : 'btn-primary'}`}
+                disabled={!linkConnected || realtimeSensorRecords.length === 0 || diagRunning}
+                onClick={() => setAutoPollRealtime((v) => !v)}
+              >
+                {autoPollRealtime ? 'Пауза (1.5 сек)' : 'Автообновление (1.5 сек)'}
+              </button>
+            </div>
+
+            <div className="form-row">
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={!linkConnected || diagRunning || realtimeSensorRecords.length === 0}
+                onClick={() =>
+                  void pollErdListPaced(
+                    realtimeSensorRecords.map((item) => item.rec.erd),
+                    55,
+                    'Обновление датчиков',
+                  )
+                }
+              >
+                Обновить все ({realtimeSensorRecords.length})
+              </button>
+              <span className="muted-note">
+                Только ответившие датчики, статусы узлов и счётчики
+              </span>
+            </div>
+
+            {realtimeSensorRecords.length === 0 ? (
+              <div className="deep-scan-box">
+                <p className="muted-note">
+                  Активных датчиков пока нет. Нажмите «Полная диагностика» сверху, чтобы прибор
+                  сообщил поддерживаемые сенсоры, состояния двери, нагрев, цикл и счётчики.
+                </p>
+                {linkConnected && !diagRunning && (
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-primary"
+                    onClick={() => void handleFullDiagnostics()}
+                  >
+                    Запустить полную диагностику
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="cards-stack">
+                {realtimeSensorRecords.map(({ rec, meta, section }) => (
+                  <article key={rec.erd} className="param-card">
+                    <div className="param-head">
+                      <span className="param-name">{meta?.name ?? rec.erd}</span>
+                      <span className="param-id mono">{rec.erd}</span>
+                    </div>
+                    <div className="param-value">{rec.decodedSummary}</div>
+                    <div className="param-meta">
+                      <span className="param-hex mono">
+                        {LIVE_SECTION_LABELS[section]} · {rec.hex}
+                      </span>
+                      <span className="badge-fresh">
+                        {new Date(rec.updatedAt).toLocaleTimeString()}
+                      </span>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === 'controls' && (
+          <section className="card">
+            <div className="topbar-row">
+              <h2>Управление и Тесты</h2>
+              <label className="muted-note">
+                <input
+                  type="checkbox"
+                  checked={confirmWrites}
+                  onChange={(e) => setConfirmWrites(e.target.checked)}
+                />{' '}
+                Подтверждать Write
+              </label>
+            </div>
+
+            {pendingWrite && (
+              <div className="confirm-banner" role="alertdialog" aria-label="Подтверждение команды">
+                <div className="confirm-title">
+                  Отправить команду записи на шину GEA?
+                </div>
+                <div className="muted-note mono">
+                  {pendingWrite.label}: WRITE {pendingWrite.erd} = 0x{pendingWrite.hex}
+                </div>
+                <div className="form-row">
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-compact"
+                    disabled={!linkConnected}
+                    onClick={() => void executeWriteWithFeedback(pendingWrite)}
+                  >
+                    Подтвердить запись
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => setPendingWrite(null)}
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {CURATED_CONTROL_PRESETS.filter(
+              (grp) =>
+                grp.categories.includes(applianceCategory) ||
+                applianceCategory === 'other',
+            ).map((group) => (
+              <article key={group.id} className="param-card">
+                <div className="param-head">
+                  <span className="param-name">{group.title}</span>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    disabled={!linkConnected || diagRunning}
+                    onClick={() =>
+                      void pollErdListPaced(group.feedbackErds, 60, `Чтение ${group.id}`)
+                    }
+                  >
+                    Считать
+                  </button>
+                </div>
+                <p className="muted-note">{group.subtitle}</p>
+                <div className="cards-stack">
+                  {group.feedbackErds.map((fbId) => {
+                    const rec = liveErds[fbId];
+                    const meta = getErdEntry(fbId);
+                    if (!rec && !meta) return null;
+                    return (
+                      <div key={fbId} className="mini-stat">
+                        <div className="mini-stat-label">
+                          {fbId} · {meta?.name ?? fbId}
+                        </div>
+                        <div className="mini-stat-value">
+                          {rec ? `${rec.decodedSummary} [${rec.hex}]` : 'Не считан'}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="controls-grid">
+                  {group.buttons.map((btn) => (
+                    <button
+                      key={`${btn.erd}-${btn.hex}`}
+                      type="button"
+                      disabled={!linkConnected}
+                      className={`btn btn-compact ${
+                        btn.variant === 'primary'
+                          ? 'btn-primary'
+                          : btn.variant === 'danger'
+                            ? 'btn-danger'
+                            : ''
+                      }`}
+                      onClick={() =>
+                        requestWriteAction({
+                          erd: btn.erd,
+                          hex: btn.hex,
+                          label: btn.label,
+                          readAfter: btn.readAfter ?? group.feedbackErds,
+                        })
+                      }
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+              </article>
+            ))}
+
+            <h3 className="section-heading">
+              Все RW-регистры для прибора ({writableCatalogErds.length})
+            </h3>
+            <input
+              className="input"
+              type="search"
+              placeholder="Фильтр RW-команд по ERD или названию..."
+              value={controlsSearch}
+              onChange={(e) => setControlsSearch(e.target.value)}
+            />
+            <div className="cards-stack">
+              {writableCatalogErds.slice(0, 40).map((entry) => {
+                const live = liveErds[entry.id];
+                const enumField = entry.fields.find((f) => f.type === 'enum' && f.values);
+                const hexDraft = customRwHex[entry.id] ?? (live?.hex || '01');
+                return (
+                  <article key={entry.id} className="param-card">
+                    <div className="param-head">
+                      <span className="param-name">{entry.name}</span>
+                      <span className="param-id mono">{entry.id}</span>
+                    </div>
+                    <div className="param-value">
+                      {live ? live.decodedSummary : 'Не опрошен'}
+                    </div>
+                    <div className="param-meta">
+                      <span className="param-hex mono">
+                        {live ? `HEX: ${live.hex}` : entry.desc || 'RW'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        disabled={!linkConnected}
+                        onClick={() => void sendCmd({ cmd: 'read', erd: entry.id })}
+                      >
+                        Read
+                      </button>
+                    </div>
+                    {enumField?.values ? (
+                      <div className="controls-grid">
+                        {Object.entries(enumField.values)
+                          .slice(0, 6)
+                          .map(([valKey, valLabel]) => {
+                            const num = Number.parseInt(valKey, 10);
+                            if (Number.isNaN(num) || !valLabel || num === 255) return null;
+                            const byteHex = num.toString(16).toUpperCase().padStart(2, '0');
+                            return (
+                              <button
+                                key={valKey}
+                                type="button"
+                                className="btn btn-compact"
+                                disabled={!linkConnected}
+                                onClick={() =>
+                                  requestWriteAction({
+                                    erd: entry.id,
+                                    hex: byteHex,
+                                    label: `${entry.name}: ${valLabel}`,
+                                    readAfter: [entry.id],
+                                  })
+                                }
+                              >
+                                {valLabel} ({byteHex})
+                              </button>
+                            );
+                          })}
+                      </div>
+                    ) : (
+                      <div className="form-row">
+                        <input
+                          className="input mono input-grow"
+                          aria-label={`Hex для ${entry.id}`}
+                          value={hexDraft}
+                          onChange={(e) =>
+                            setCustomRwHex((prev) => ({ ...prev, [entry.id]: e.target.value }))
+                          }
+                          placeholder="01"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-warn btn-compact"
+                          disabled={!linkConnected}
+                          onClick={() =>
+                            requestWriteAction({
+                              erd: entry.id,
+                              hex: hexDraft,
+                              label: entry.name,
+                              readAfter: [entry.id],
+                            })
+                          }
+                        >
+                          Write
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {tab === 'live' && (
           <section className="card">
             <div className="topbar-row">
@@ -681,7 +1171,58 @@ export function App(): React.ReactElement {
 
         {tab === 'scanner' && (
           <section className="card">
-            <h2>Bus Scanner &amp; Raw ERD</h2>
+            <h2>Bus Scanner &amp; Discovery</h2>
+
+            <div className="deep-scan-box">
+              <div className="topbar-row">
+                <strong>Поиск скрытых ERD (Discovery &amp; Sniffer)</strong>
+                <span className="pill">
+                  Найдено: {Object.keys(liveErds).length} (Unknown: {unknownRespondedCount})
+                </span>
+              </div>
+              <p className="muted-note">
+                Перебор диапазонов 0x0000–0x01FF, 0x2000–0x24FF и 0xF000–0xF200 (включая Unknown ERD)
+                для сбора полной карты SmartHQ по конкретному прибору.
+              </p>
+              <div className="form-row">
+                {!diagRunning ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-compact"
+                    disabled={!linkConnected}
+                    onClick={() => void handleDeepDiscovery()}
+                  >
+                    Глубокий поиск скрытых ERD (2305)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-compact"
+                    onClick={() => {
+                      diagCancelRef.current = true;
+                    }}
+                  >
+                    Стоп ({diagDone} / {diagTotal})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  disabled={Object.keys(liveErds).length === 0}
+                  onClick={() => downloadDump('json')}
+                >
+                  Скачать дамп (JSON)
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  disabled={Object.keys(liveErds).length === 0}
+                  onClick={() => downloadDump('txt')}
+                >
+                  Скачать дамп (TXT)
+                </button>
+              </div>
+            </div>
 
             <div className="form-row">
               <input

@@ -49,6 +49,7 @@ export interface LiveErdRecord {
   erd: string;
   src: string;
   hex: string;
+  rawHex: string;
   decodedSummary: string;
   decodedFields: DecodedField[];
   updatedAt: number;

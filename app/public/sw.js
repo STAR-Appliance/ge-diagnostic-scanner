@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ge-diag-offline-v1';
+const CACHE_NAME = 'ge-diag-offline-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
