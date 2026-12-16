@@ -259,6 +259,102 @@ def build_re_documented_erds() -> list[dict]:
     ]
 
 
+def build_smarthq_service_erds() -> list[dict]:
+    """Verified SmartHQ Service Mode ERDs captured from GE PFD87GSPV0RS Gas Dryer."""
+    return [
+        {
+            "id": "0xF011",
+            "name": "SmartHQ Service Load Control Mask",
+            "group": "laundry",
+            "role": "control",
+            "ops": ["read", "write"],
+            "desc": "5-byte relay load mask: 0402000000=Drum Motor, 0401000001=Steam Valve, 0401010000=Igniter, 0400000000=All Off",
+            "fields": [{"name": "Load Mask", "type": "raw", "offset": 0, "size": 5}],
+        },
+        {
+            "id": "0xF163",
+            "name": "SmartHQ Service Relay Gate",
+            "group": "laundry",
+            "role": "control",
+            "ops": ["read", "write"],
+            "desc": "2-byte relay gate: 0101=Enable Test Output, 0100=Disable / Reset",
+            "fields": [{"name": "Relay Gate", "type": "raw", "offset": 0, "size": 2}],
+        },
+        {
+            "id": "0xF013",
+            "name": "Service Telemetry 0xF013",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode status / start button telemetry",
+            "fields": [],
+        },
+        {
+            "id": "0xF014",
+            "name": "Service Telemetry 0xF014",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode relay / load feedback",
+            "fields": [],
+        },
+        {
+            "id": "0xF015",
+            "name": "Service Sensor 0xF015",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode sensor probe (Inlet / Outlet / Moisture candidate)",
+            "fields": [],
+        },
+        {
+            "id": "0xF016",
+            "name": "Service Sensor 0xF016",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode sensor probe (Inlet / Outlet / Moisture candidate)",
+            "fields": [],
+        },
+        {
+            "id": "0xF0B8",
+            "name": "Service Status 0xF0B8",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode controller / start state",
+            "fields": [],
+        },
+        {
+            "id": "0xF30C",
+            "name": "Service Sensor 0xF30C",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode sensor probe (Inlet / Outlet / Moisture candidate)",
+            "fields": [],
+        },
+        {
+            "id": "0xF30E",
+            "name": "Service Sensor 0xF30E",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode sensor probe (Inlet / Outlet / Moisture candidate)",
+            "fields": [],
+        },
+        {
+            "id": "0xF311",
+            "name": "Service Sensor 0xF311",
+            "group": "laundry",
+            "role": "sensor",
+            "ops": ["read"],
+            "desc": "SmartHQ Service Mode sensor probe (Inlet / Outlet / Moisture candidate)",
+            "fields": [],
+        },
+    ]
+
+
 def main() -> None:
     with ERD_DEF_PATH.open("r", encoding="utf-8") as f:
         raw_defs = json.load(f)
@@ -357,6 +453,20 @@ def main() -> None:
                 "desc": "Imported from ge-appliances-re/lcd-wall-oven",
                 "fields": fields,
             }
+
+    # Apply verified SmartHQ Service Mode 0xFxxx ERDs (takes precedence over generic LWO labels)
+    for srv_entry in build_smarthq_service_erds():
+        erd_id = norm_erd(srv_entry["id"])
+        catalog_entries[erd_id] = {
+            "id": erd_id,
+            "name": srv_entry["name"],
+            "symbol": None,
+            "group": srv_entry["group"],
+            "role": srv_entry["role"],
+            "ops": srv_entry["ops"],
+            "desc": f"{srv_entry['desc']} [SmartHQ Capture]",
+            "fields": srv_entry["fields"],
+        }
 
     # Merge ERDs present in gehome but missing from previous sources
     for erd_id, sym in gehome_codes.items():

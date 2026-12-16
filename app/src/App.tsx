@@ -18,7 +18,8 @@ import {
   TerminalIcon,
 } from './components/Icons';
 import { IosSwitch } from './components/IosSwitch';
-import { RawSnifferView } from './components/RawSnifferView';
+import { LiveGraphsView, type ErdSamplePoint } from './components/LiveGraphsView';
+import { RawSnifferView, type SnifferEntry } from './components/RawSnifferView';
 import {
   GeBleTransport,
   isServedFromBoard,
@@ -30,8 +31,15 @@ import {
   detectDryerFuelType,
   isServiceModeActive,
   type DryerFuelType,
+  type ServiceRelayKey,
 } from './services/componentProfiles';
-import { decodeErdPayload, erdCatalog, getErdEntry, normalizeErdId } from './services/erdDecoder';
+import {
+  decodeErdPayload,
+  erdCatalog,
+  extractNumericSample,
+  getErdEntry,
+  normalizeErdId,
+} from './services/erdDecoder';
 import {
   buildDeepDiscoveryErdList,
   buildDiagnosticsErdList,
@@ -47,6 +55,8 @@ import {
   isLiveSensorRecord,
   isUserSettingNotFault,
   LIVE_SECTION_LABELS,
+  SERVICE_MODE_TELEMETRY_ERDS,
+  SERVICE_SENSOR_PROBE_ERDS,
   trimTrailingZerosHex,
   type LiveSectionKey,
 } from './services/geDiagnostics';
@@ -113,7 +123,15 @@ function formatTimestampMs(): string {
   return `${hh}:${mm}:${ss}.${ms}`;
 }
 
-function formatSnifferRawLine(bus: string, src: string, dst: string, hexRaw: string): string {
+const SNIFFER_MAX_ENTRIES = 5000;
+
+function parseSnifferRawEntry(
+  id: number,
+  bus: string,
+  src: string,
+  dst: string,
+  hexRaw: string,
+): SnifferEntry {
   const hex = hexRaw.replace(/\s+/g, '').toUpperCase();
   const cmdByte = hex.slice(0, 2);
   let detail = cmdByte ? `CMD=0x${cmdByte}` : 'RAW';
@@ -128,23 +146,42 @@ function formatSnifferRawLine(bus: string, src: string, dst: string, hexRaw: str
             ? 'ERD_SUB'
             : 'ERD_PUB';
     detail = `${cmdName}(0x${cmdByte}) ERD=${erdHex}`;
+  } else if ((cmdByte === 'A0' || cmdByte === 'A2') && hex.length >= 6) {
+    const erdHex = `0x${hex.slice(2, 6)}`;
+    detail = `${cmdByte === 'A2' ? 'GEA_WR' : 'GEA_RD'}(0x${cmdByte}) ERD=${erdHex}`;
   }
-  return `[${formatTimestampMs()}] ${bus || 'GEA'} ${src}->${dst} ${detail} HEX=${hex}`;
+  const line = `[${formatTimestampMs()}] ${bus || 'GEA'} ${src}->${dst} ${detail} HEX=${hex}`;
+  const isWrite = cmdByte === 'A2' || cmdByte === 'F1';
+  return {
+    id,
+    line,
+    cmdByte,
+    dedupKey: `${bus}|${src}|${dst}|${hex}`,
+    isWrite,
+  };
 }
 
 export function App(): React.ReactElement {
   const [screen, setScreen] = useState<ScreenKey>('home');
+  const [liveSubTab, setLiveSubTab] = useState<'sensors' | 'graphs'>('sensors');
   const [transportMode, setTransportMode] = useState<TransportMode>('auto');
   const [showTechHex, setShowTechHex] = useState(false);
   const [confirmWrites, setConfirmWrites] = useState(false);
 
   const [passiveSniffer, setPassiveSniffer] = useState(false);
   const [snifferRecording, setSnifferRecording] = useState(false);
-  const [snifferLines, setSnifferLines] = useState<string[]>([]);
+  const [snifferEntries, setSnifferEntries] = useState<SnifferEntry[]>([]);
   const passiveSnifferRef = useRef(false);
   const snifferRecordingRef = useRef(false);
+  const snifferIdRef = useRef(1);
 
   const [manualDryerFuel, setManualDryerFuel] = useState<DryerFuelType | null>(null);
+  const [activeRelays, setActiveRelays] = useState<Record<ServiceRelayKey, boolean>>({
+    motor: false,
+    igniter: false,
+    steam: false,
+  });
+  const [erdHistory, setErdHistory] = useState<Record<string, ErdSamplePoint[]>>({});
 
   const [linkConnected, setLinkConnected] = useState(false);
   const [deviceName, setDeviceName] = useState('');
@@ -181,12 +218,15 @@ export function App(): React.ReactElement {
   const appendLog = (kind: LogMessage['kind'], text: string): void => {
     const id = logIdRef.current++;
     const ts = formatTimestampMs();
-    setLogs((prev) => [{ id, ts, kind, text }, ...prev].slice(0, 220));
+    setLogs((prev) => [{ id, ts, kind, text }, ...prev].slice(0, 250));
   };
 
-  const appendSnifferLine = (line: string): void => {
+  const appendSnifferEntry = (entry: SnifferEntry): void => {
     if (!snifferRecordingRef.current) return;
-    setSnifferLines((prev) => [line, ...prev].slice(0, 500));
+    setSnifferEntries((prev) => {
+      const next = [...prev, entry];
+      return next.length > SNIFFER_MAX_ENTRIES ? next.slice(-SNIFFER_MAX_ENTRIES) : next;
+    });
   };
 
   const transportRef = useRef<GeBleTransport | null>(null);
@@ -202,6 +242,7 @@ export function App(): React.ReactElement {
             const hex = trimTrailingZerosHex(rawHex);
             const src = String(msg.src ?? '');
             const decoded = decodeErdPayload(erd, rawHex);
+            const nowTs = Date.now();
             setLiveErds((prev) => ({
               ...prev,
               [erd]: {
@@ -211,17 +252,42 @@ export function App(): React.ReactElement {
                 rawHex,
                 decodedSummary: decoded.summary,
                 decodedFields: decoded.fields,
-                updatedAt: Date.now(),
+                updatedAt: nowTs,
               },
             }));
+
+            // Sync relay indicators if 0xF011 echoes back from board
+            if (erd === '0xF011') {
+              const clean = rawHex.replace(/\s+/g, '').toUpperCase();
+              setActiveRelays({
+                motor: clean === '0402000000',
+                igniter: clean === '0401010000',
+                steam: clean === '0401000001',
+              });
+            }
+
+            // Record numeric history (last 60 points per ERD) for real-time Graphs
+            const sample = extractNumericSample(erd, rawHex);
+            if (sample !== null) {
+              setErdHistory((prev) => {
+                const list = prev[erd] ? [...prev[erd], { ts: nowTs, val: sample }] : [{ ts: nowTs, val: sample }];
+                return { ...prev, [erd]: list.length > 60 ? list.slice(-60) : list };
+              });
+            }
+
             const entry = getErdEntry(erd);
             appendLog(
               t === 'erd' ? 'erd' : 'write_ok',
-              `${erd} (${entry?.name ?? 'Unknown'}) = ${decoded.summary} [${hex}]`,
+              `${erd} (${entry?.name ?? 'Unknown'}) = ${decoded.summary} [${rawHex || hex}]`,
             );
-            appendSnifferLine(
-              `[${formatTimestampMs()}] RX ${src || '0x??'}->SCANNER ERD=${erd} HEX=${rawHex || hex}`,
-            );
+            const isWr = t === 'write_ok';
+            appendSnifferEntry({
+              id: snifferIdRef.current++,
+              line: `[${formatTimestampMs()}] ${isWr ? 'WR_OK' : 'RX'} ${src || '0x??'}->SCANNER ERD=${erd} HEX=${rawHex || hex}`,
+              cmdByte: isWr ? 'A2' : 'A0',
+              dedupKey: `${t}|${src}|${erd}|${rawHex || hex}`,
+              isWrite: isWr,
+            });
           } else if (t === 'err') {
             appendLog('err', `${String(msg.op ?? 'op')} ${String(msg.erd ?? '')}: ${String(msg.msg ?? 'error')}`);
           } else if (t === 'raw') {
@@ -230,7 +296,7 @@ export function App(): React.ReactElement {
             const dst = String(msg.dst ?? '');
             const hex = String(msg.hex ?? '');
             appendLog('raw', `[${bus}] ${src} -> ${dst}: ${hex}`);
-            appendSnifferLine(formatSnifferRawLine(bus, src, dst, hex));
+            appendSnifferEntry(parseSnifferRawEntry(snifferIdRef.current++, bus, src, dst, hex));
           } else if (t === 'log') {
             appendLog('log', String(msg.msg ?? ''));
           }
@@ -330,27 +396,34 @@ export function App(): React.ReactElement {
   const handleStopSnifferRec = (): void => {
     snifferRecordingRef.current = false;
     setSnifferRecording(false);
-    showToast(`Запись остановлена (${snifferLines.length} кадров)`);
+    showToast(`Запись остановлена (${snifferEntries.length} кадров)`);
   };
 
-  const handleCopySnifferLog = async (): Promise<void> => {
-    if (snifferLines.length === 0) return;
-    // Chronological order (oldest -> newest) for easy reading & sharing
-    const chronological = [...snifferLines].reverse().join('\n');
+  const handleDownloadSnifferTxt = (lines: string[]): void => {
+    if (lines.length === 0) return;
+    const text = lines.join('\n');
+    const modelSlug = (cleanModel || 'bus').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ge-sniffer-${modelSlug}-${stamp}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Сохранён файл лога (${lines.length} строк)`);
+  };
+
+  const handleCopySnifferLog = async (lines: string[]): Promise<void> => {
+    if (lines.length === 0) return;
+    const text = lines.join('\n');
     try {
-      await navigator.clipboard.writeText(chronological);
-      showToast(`Скопировано ${snifferLines.length} строк лога`);
+      await navigator.clipboard.writeText(text);
+      showToast(`Скопировано ${lines.length} строк лога`);
     } catch {
-      const blob = new Blob([chronological], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `ge-sniffer-${Date.now()}.txt`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast('Сохранён файл лога .txt');
+      handleDownloadSnifferTxt(lines);
     }
   };
 
@@ -482,15 +555,22 @@ export function App(): React.ReactElement {
     return buckets;
   }, [liveSensorList]);
 
-  const livePollIdsKey = useMemo(
-    () =>
+  const livePollIdsKey = useMemo(() => {
+    const set = new Set<string>(
       Object.values(liveErds)
         .filter((rec) => isLiveSensorRecord(rec, getErdEntry(rec.erd)))
-        .map((r) => r.erd)
-        .sort()
-        .join(','),
-    [liveErds],
-  );
+        .map((r) => r.erd),
+    );
+    // Automatically include 0xFxxx Service Mode ERDs during active Service Mode or Dryer testing
+    if (isServiceModeActive(liveErds) || applianceCategory === 'dryer' || applianceCategory === 'other') {
+      for (const id of SERVICE_MODE_TELEMETRY_ERDS) {
+        set.add(id);
+      }
+      set.add('0x2012');
+      set.add('0x200A');
+    }
+    return Array.from(set).sort().join(',');
+  }, [applianceCategory, liveErds]);
 
   useEffect(() => {
     if (!autoPollLive || !linkConnected || screen !== 'live' || diagRunning || passiveSniffer) {
@@ -529,17 +609,39 @@ export function App(): React.ReactElement {
       return;
     }
     setErrorMsg('');
-    const erd = normalizeErdId(req.erd);
-    const cleanHex = req.hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
     try {
-      await transportRef.current!.sendCommand({ cmd: 'write', erd, hex: cleanHex });
-      appendLog('write_ok', `WRITE ${erd} <= ${cleanHex} (${req.label})`);
-      showToast(`Отправлено: ${req.label}`);
-      await sleepMs(140);
-      const readTargets = Array.from(new Set([erd, ...req.readAfter.map(normalizeErdId)]));
+      for (const step of req.steps) {
+        const erd = normalizeErdId(step.erd);
+        const cleanHex = step.hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
+        await transportRef.current!.sendCommand({ cmd: 'write', erd, hex: cleanHex });
+        appendLog('write_ok', `WRITE ${erd} <= ${cleanHex} (${req.label})`);
+        if (step.delayAfterMs && step.delayAfterMs > 0) {
+          await sleepMs(step.delayAfterMs);
+        } else {
+          await sleepMs(120);
+        }
+      }
+
+      if (req.relayUpdate) {
+        if (req.relayUpdate.relay === 'all_off') {
+          setActiveRelays({ motor: false, igniter: false, steam: false });
+        } else {
+          const targetRelay = req.relayUpdate.relay;
+          setActiveRelays({
+            motor: targetRelay === 'motor' ? req.relayUpdate.on : false,
+            igniter: targetRelay === 'igniter' ? req.relayUpdate.on : false,
+            steam: targetRelay === 'steam' ? req.relayUpdate.on : false,
+          });
+        }
+      }
+
+      showToast(`Выполнено: ${req.label}`);
+      const writtenIds = req.steps.map((s) => normalizeErdId(s.erd));
+      const readTargets = Array.from(new Set([...writtenIds, ...req.readAfter.map(normalizeErdId)]));
       for (const target of readTargets) {
+        if (passiveSnifferRef.current) break;
         await transportRef.current!.sendCommand({ cmd: 'read', erd: target });
-        await sleepMs(60);
+        await sleepMs(55);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -1043,7 +1145,7 @@ export function App(): React.ReactElement {
                 </span>
                 <div className="tile-title-sm">Raw &amp; Sniffer</div>
                 <div className="tile-sub">
-                  {passiveSniffer ? `${snifferLines.length} RX` : `${Object.keys(liveErds).length} ERD`}
+                  {passiveSniffer ? `${snifferEntries.length} RX` : `${Object.keys(liveErds).length} ERD`}
                 </div>
               </button>
             </section>
@@ -1151,22 +1253,43 @@ export function App(): React.ReactElement {
           </>
         )}
 
-        {/* ==================== LIVE DATA ==================== */}
+        {/* ==================== LIVE DATA (LOAD STATUS & GRAPHS) ==================== */}
         {screen === 'live' && (
           <>
             <section className="oled-card">
+              <div className="segmented-control" role="tablist" aria-label="Live Data режим">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={liveSubTab === 'sensors'}
+                  className={`seg-btn ${liveSubTab === 'sensors' ? 'seg-btn-blue' : ''}`}
+                  onClick={() => setLiveSubTab('sensors')}
+                >
+                  Sensors &amp; Relays
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={liveSubTab === 'graphs'}
+                  className={`seg-btn ${liveSubTab === 'graphs' ? 'seg-btn-blue' : ''}`}
+                  onClick={() => setLiveSubTab('graphs')}
+                >
+                  Graphs
+                </button>
+              </div>
+
               <div className="row-between">
                 <div>
                   <h2 className="card-title-primary">Live Auto-Poll (1.5s)</h2>
                   <p className="card-subtitle">
                     {autoPollLive
-                      ? `Активно · опрос ${liveSensorList.length} датчиков`
-                      : 'Циклическое обновление температур, двери и RPM'}
+                      ? `Активно · опрос датчиков и 0xFxxx`
+                      : 'Циклическое обновление температур, двери, RPM и 0xFxxx'}
                   </p>
                 </div>
                 <IosSwitch
                   checked={autoPollLive}
-                  disabled={!linkConnected || liveSensorList.length === 0 || diagRunning || passiveSniffer}
+                  disabled={!linkConnected || diagRunning || passiveSniffer}
                   tone="green"
                   label="Live Auto-Poll 1.5s"
                   onToggle={() => setAutoPollLive((v) => !v)}
@@ -1178,66 +1301,201 @@ export function App(): React.ReactElement {
                   type="button"
                   className="btn btn-sm btn-primary"
                   disabled={!linkConnected || diagRunning || passiveSniffer}
-                  onClick={() => {
-                    if (liveSensorList.length > 0) {
-                      void pollErdListPaced(
-                        liveSensorList.map((item) => item.rec.erd),
-                        55,
-                        'Обновление датчиков',
-                      );
-                    } else {
-                      void handleFullDiagnostics();
-                    }
-                  }}
+                  onClick={() =>
+                    void pollErdListPaced(
+                      Array.from(
+                        new Set([
+                          ...SERVICE_MODE_TELEMETRY_ERDS,
+                          '0x2012',
+                          '0x200A',
+                          '0x2000',
+                          ...liveSensorList.map((item) => item.rec.erd),
+                        ]),
+                      ),
+                      55,
+                      'Опрос датчиков и 0xFxxx',
+                    )
+                  }
                 >
-                  {liveSensorList.length > 0 ? 'Refresh Now' : 'Scan Appliance'}
+                  Poll Sensors &amp; 0xFxxx
                 </button>
-                <input
-                  className="input input-grow"
-                  type="search"
-                  placeholder="Фильтр датчиков..."
-                  value={liveSearch}
-                  onChange={(e) => setLiveSearch(e.target.value)}
-                />
+                {liveSubTab === 'sensors' && (
+                  <input
+                    id="live-sensor-filter"
+                    name="liveSearch"
+                    className="input input-grow"
+                    type="search"
+                    placeholder="Фильтр датчиков..."
+                    value={liveSearch}
+                    onChange={(e) => setLiveSearch(e.target.value)}
+                  />
+                )}
               </div>
             </section>
 
-            {liveSensorList.length === 0 ? (
-              <section className="oled-card">
-                <h3 className="card-title-primary">Нет активных датчиков</h3>
-                <p className="card-subtitle">
-                  Подключитесь к прибору и нажмите «Полная диагностика» на главном экране. Статические маски
-                  (*Allowables, Request processed, Not Applicable) скрыты автоматически.
-                </p>
-              </section>
+            {liveSubTab === 'graphs' ? (
+              <LiveGraphsView
+                erdHistory={erdHistory}
+                liveErds={liveErds}
+                autoPollLive={autoPollLive}
+                linkConnected={linkConnected}
+                passiveSniffer={passiveSniffer}
+                onPollServiceErds={() =>
+                  void pollErdListPaced(
+                    [...SERVICE_MODE_TELEMETRY_ERDS, '0x2012', '0x200A'],
+                    55,
+                    'Опрос 0xFxxx',
+                  )
+                }
+              />
             ) : (
-              LIVE_SECTION_ORDER.map((sectionKey) => {
-                const items = groupedLiveSensors[sectionKey];
-                if (items.length === 0) return null;
-                return (
-                  <React.Fragment key={sectionKey}>
-                    <p className="section-label">
-                      {LIVE_SECTION_LABELS[sectionKey]} ({items.length})
-                    </p>
-                    {items.map(({ rec, meta }) => (
-                      <article key={rec.erd} className="oled-card">
-                        <div className="row-between">
-                          <span className="card-subtitle">{meta?.name ?? rec.erd}</span>
-                          <span className="pill-tag pill-green">
-                            {new Date(rec.updatedAt).toLocaleTimeString()}
+              <>
+                {/* Load Status & Primary Sensors */}
+                <section className="oled-card" aria-label="Load Status & Primary Sensors">
+                  <div className="row-between">
+                    <h3 className="card-title-primary">Load Status &amp; Primary Sensors</h3>
+                    <span className={`pill-tag ${serviceModeOn ? 'pill-amber' : ''}`}>
+                      {serviceModeOn ? 'Service Mode' : 'Consumer'}
+                    </span>
+                  </div>
+                  <div className="metric-strip">
+                    <div className="metric-chip">
+                      <div className="metric-chip-label">Inlet Thermistor</div>
+                      <div className="metric-chip-val">
+                        {liveErds['0xF311']
+                          ? `${liveErds['0xF311'].decodedSummary} [${liveErds['0xF311'].rawHex || liveErds['0xF311'].hex}]`
+                          : '— (0xF311)'}
+                      </div>
+                    </div>
+                    <div className="metric-chip">
+                      <div className="metric-chip-label">Outlet Thermistor</div>
+                      <div className="metric-chip-val">
+                        {liveErds['0xF30E']
+                          ? `${liveErds['0xF30E'].decodedSummary} [${liveErds['0xF30E'].rawHex || liveErds['0xF30E'].hex}]`
+                          : '— (0xF30E)'}
+                      </div>
+                    </div>
+                    <div className="metric-chip">
+                      <div className="metric-chip-label">Moisture Sensor (VDC)</div>
+                      <div className="metric-chip-val">
+                        {liveErds['0xF015']
+                          ? `${liveErds['0xF015'].decodedSummary} [${liveErds['0xF015'].rawHex || liveErds['0xF015'].hex}]`
+                          : '— (0xF015)'}
+                      </div>
+                    </div>
+                    <div className="metric-chip">
+                      <div className="metric-chip-label">Door Status (0x2012 / 0x200A)</div>
+                      <div className="metric-chip-val">
+                        {liveErds['0x2012']?.decodedSummary || liveErds['0x200A']?.decodedSummary || '—'}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Relay Status */}
+                <section className="oled-card" aria-label="Relay Status">
+                  <div className="row-between">
+                    <h3 className="card-title-primary">Relay Status</h3>
+                    <span className="card-subtitle">
+                      {liveErds['0xF011']?.decodedSummary || 'All Relays OFF'}
+                    </span>
+                  </div>
+                  <div className="relay-grid">
+                    <div className={`relay-tile ${activeRelays.motor ? 'relay-tile-on' : ''}`}>
+                      <span className="relay-name">Drum Motor</span>
+                      <span className={`relay-state ${activeRelays.motor ? 'relay-state-on' : ''}`}>
+                        {activeRelays.motor ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <div className={`relay-tile ${activeRelays.igniter ? 'relay-tile-on' : ''}`}>
+                      <span className="relay-name">Igniter Relay</span>
+                      <span className={`relay-state ${activeRelays.igniter ? 'relay-state-on' : ''}`}>
+                        {activeRelays.igniter ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <div className={`relay-tile ${activeRelays.steam ? 'relay-tile-on' : ''}`}>
+                      <span className="relay-name">Steam Relay</span>
+                      <span className={`relay-state ${activeRelays.steam ? 'relay-state-on' : ''}`}>
+                        {activeRelays.steam ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Service Mode 0xFxxx Calibration Probes (always displays raw HEX for sensor mapping) */}
+                <section className="oled-card" aria-label="Service Mode 0xFxxx Sensor Probes">
+                  <div className="row-between">
+                    <div>
+                      <h3 className="card-title-primary">Service Telemetry (0xFxxx)</h3>
+                      <p className="card-subtitle">
+                        Значения + raw HEX для сопоставления Inlet / Outlet / Moisture
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!linkConnected || diagRunning || passiveSniffer}
+                      onClick={() =>
+                        void pollErdListPaced(SERVICE_MODE_TELEMETRY_ERDS, 55, 'Опрос 0xFxxx')
+                      }
+                    >
+                      Read 0xFxxx
+                    </button>
+                  </div>
+                  <div className="kv-list">
+                    {[...SERVICE_SENSOR_PROBE_ERDS, '0xF013', '0xF014', '0xF0B8'].map((id) => {
+                      const rec = liveErds[id];
+                      return (
+                        <div key={id} className="kv-row">
+                          <span className="kv-label mono">{id}</span>
+                          <span className="kv-value mono">
+                            {rec
+                              ? `${rec.decodedSummary} · HEX ${rec.rawHex || rec.hex}`
+                              : '— (не опрошен)'}
                           </span>
                         </div>
-                        <div className="sensor-val">{rec.decodedSummary}</div>
-                        {showTechHex && (
-                          <div className="tech-meta">
-                            {rec.erd} · HEX {rec.hex}
-                          </div>
-                        )}
-                      </article>
-                    ))}
-                  </React.Fragment>
-                );
-              })
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {liveSensorList.length === 0 ? (
+                  <section className="oled-card">
+                    <h3 className="card-title-primary">Остальные датчики не считаны</h3>
+                    <p className="card-subtitle">
+                      Нажмите «Полная диагностика» на главном экране или «Poll Sensors &amp; 0xFxxx» выше.
+                    </p>
+                  </section>
+                ) : (
+                  LIVE_SECTION_ORDER.map((sectionKey) => {
+                    const items = groupedLiveSensors[sectionKey];
+                    if (items.length === 0) return null;
+                    return (
+                      <React.Fragment key={sectionKey}>
+                        <p className="section-label">
+                          {LIVE_SECTION_LABELS[sectionKey]} ({items.length})
+                        </p>
+                        {items.map(({ rec, meta }) => (
+                          <article key={rec.erd} className="oled-card">
+                            <div className="row-between">
+                              <span className="card-subtitle">{meta?.name ?? rec.erd}</span>
+                              <span className="pill-tag pill-green">
+                                {new Date(rec.updatedAt).toLocaleTimeString()}
+                              </span>
+                            </div>
+                            <div className="sensor-val">{rec.decodedSummary}</div>
+                            {(showTechHex || rec.erd.startsWith('0xF')) && (
+                              <div className="tech-meta">
+                                {rec.erd} · HEX {rec.rawHex || rec.hex}
+                              </div>
+                            )}
+                          </article>
+                        ))}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </>
             )}
           </>
         )}
@@ -1253,6 +1511,7 @@ export function App(): React.ReactElement {
             passiveSniffer={passiveSniffer}
             diagRunning={diagRunning}
             liveErds={liveErds}
+            activeRelays={activeRelays}
             showTechHex={showTechHex}
             pendingWrite={pendingWrite}
             onRequestWrite={handleRequestWrite}
@@ -1480,7 +1739,7 @@ export function App(): React.ReactElement {
             linkConnected={linkConnected}
             passiveSniffer={passiveSniffer}
             snifferRecording={snifferRecording}
-            snifferLines={snifferLines}
+            snifferEntries={snifferEntries}
             diagRunning={diagRunning}
             diagDone={diagDone}
             diagTotal={diagTotal}
@@ -1490,8 +1749,9 @@ export function App(): React.ReactElement {
             onTogglePassiveSniffer={() => void handleTogglePassiveSniffer()}
             onStartSnifferRec={handleStartSnifferRec}
             onStopSnifferRec={handleStopSnifferRec}
-            onClearSnifferRec={() => setSnifferLines([])}
-            onCopySnifferLog={() => void handleCopySnifferLog()}
+            onClearSnifferRec={() => setSnifferEntries([])}
+            onCopySnifferLog={(lines) => void handleCopySnifferLog(lines)}
+            onDownloadSnifferTxt={handleDownloadSnifferTxt}
             onSendCmd={(cmd) => void sendCmd(cmd)}
             onDeepDiscovery={() => void handleDeepDiscovery()}
             onStopDiag={() => {

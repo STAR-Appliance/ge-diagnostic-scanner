@@ -850,3 +850,71 @@ body {
   font-size: 0.72rem;
   color: var(--muted);
 }
+
+.hint-callout {
+  background: rgba(255, 159, 10, 0.12);
+  border: 1px solid rgba(255, 159, 10, 0.45);
+  border-radius: 10px;
+  padding: 0.55rem 0.7rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #ffd58c;
+}
+
+.relay-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+.relay-tile {
+  background: #0d0d0f;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 0.55rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  align-items: center;
+  text-align: center;
+}
+
+.relay-tile-on {
+  border-color: rgba(48, 209, 88, 0.75);
+  background: rgba(48, 209, 88, 0.12);
+}
+
+.relay-name {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.relay-state {
+  font-size: 0.84rem;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.relay-state-on {
+  color: var(--green);
+}
+
+.graph-wrap {
+  background: #08080a;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.4rem 0.25rem 0.2rem;
+  overflow: hidden;
+}
+
+.graph-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.graph-legend {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem;
+}

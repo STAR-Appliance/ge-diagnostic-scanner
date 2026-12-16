@@ -1,16 +1,26 @@
-import type { ApplianceCategory } from './geDiagnostics';
+import { SERVICE_MODE_TELEMETRY_ERDS, type ApplianceCategory } from './geDiagnostics';
 import type { LiveErdRecord } from '../types/erd';
 
 export type ComponentControlType = 'toggle' | 'segmented' | 'action' | 'pending_probe';
 export type DryerFuelType = 'gas' | 'electric';
+export type ServiceRelayKey = 'motor' | 'igniter' | 'steam';
+
+export interface WriteStep {
+  erd: string;
+  hex: string;
+  delayAfterMs?: number;
+}
 
 export interface ComponentStepOption {
   label: string;
   erd: string;
   hex: string;
+  /** Optional multi-step SmartHQ write sequence (overrides single erd/hex when present) */
+  steps?: WriteStep[];
   matchFeedback?: string[];
   variant?: 'default' | 'primary' | 'danger';
   dangerous?: boolean;
+  relayUpdate?: { relay: ServiceRelayKey | 'all_off'; on: boolean };
 }
 
 export interface ComponentCardSpec {
@@ -18,17 +28,44 @@ export interface ComponentCardSpec {
   title: string;
   subtitle: string;
   categories: ApplianceCategory[];
-  /** Optional fuel filter when category === 'dryer' */
   dryerFuel?: DryerFuelType;
   controlType: ComponentControlType;
   feedbackErds: string[];
   metricErds?: Array<{ erd: string; label: string }>;
-  /** True when Drum Light should switch target ERD dynamically (0x217C in Service Mode, 0x217D in Consumer Mode) */
   dynamicDrumLight?: boolean;
-  /** True when no verified direct write ERD exists in references (honest pending status + Probe) */
+  relayKey?: ServiceRelayKey;
+  /** Prominent safety / usage notice displayed directly on the card */
+  hintBanner?: string;
   isProbe?: boolean;
   probeErds?: string[];
   options: ComponentStepOption[];
+}
+
+export const SERVICE_MODE_ENTER_STEPS: WriteStep[] = [
+  { erd: '0x0036', hex: '0100', delayAfterMs: 250 },
+  { erd: '0x0032', hex: '0101', delayAfterMs: 200 },
+  { erd: '0xF163', hex: '0100', delayAfterMs: 200 },
+  { erd: '0xF011', hex: '0400000000', delayAfterMs: 200 },
+];
+
+export const SERVICE_MODE_EXIT_STEPS: WriteStep[] = [
+  { erd: '0xF163', hex: '0100', delayAfterMs: 200 },
+  { erd: '0xF011', hex: '0400000000', delayAfterMs: 200 },
+  { erd: '0x0036', hex: '0000', delayAfterMs: 200 },
+];
+
+export function buildSmartHqRelayOnSteps(maskHex: string): WriteStep[] {
+  return [
+    { erd: '0xF163', hex: '0101', delayAfterMs: 600 },
+    { erd: '0xF011', hex: maskHex, delayAfterMs: 200 },
+  ];
+}
+
+export function buildSmartHqRelayOffSteps(): WriteStep[] {
+  return [
+    { erd: '0xF163', hex: '0100', delayAfterMs: 200 },
+    { erd: '0xF011', hex: '0400000000', delayAfterMs: 200 },
+  ];
 }
 
 export function detectDryerFuelType(
@@ -36,7 +73,6 @@ export function detectDryerFuelType(
   liveErds: Record<string, LiveErdRecord>,
 ): DryerFuelType {
   const clean = model.trim().toUpperCase();
-  // GE Dryer model convention: 6th character (index 5) -> G = Gas, E = Electric (e.g. PFD87GSPV0RS, PTD60EBSR1WS)
   if (clean.length >= 6) {
     const ch = clean[5];
     if (ch === 'G') return 'gas';
@@ -50,8 +86,10 @@ export function detectDryerFuelType(
   return 'gas';
 }
 
+const DRYER_RELAY_FEEDBACK = ['0xF011', '0xF163', '0x2012', '0x200A', ...SERVICE_MODE_TELEMETRY_ERDS];
+
 export const COMPONENT_PROFILES: ComponentCardSpec[] = [
-  // ======================== GAS DRYER ========================
+  // ======================== GAS DRYER (REAL SMARTHQ COMMANDS) ========================
   {
     id: 'dryer_drum_light_gas',
     title: 'Drum Light',
@@ -68,27 +106,98 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
   },
   {
     id: 'dryer_motor_gas',
-    title: 'Drive Motor (барабан)',
-    subtitle: 'Реле электродвигателя привода барабана',
+    title: 'Drive / Drum Motor',
+    subtitle: 'Прямой тест двигателя барабана (SmartHQ 0xF163 → 0xF011)',
     categories: ['dryer', 'other'],
     dryerFuel: 'gas',
-    controlType: 'pending_probe',
-    isProbe: true,
-    feedbackErds: ['0x2000', '0x2001', '0x200E'],
-    probeErds: ['0x200E', '0x2000', '0x2001', '0x008F', '0x0090'],
-    options: [],
+    controlType: 'toggle',
+    relayKey: 'motor',
+    hintBanner:
+      'Дверь должна быть закрыта. Если барабан не стартует — нажмите кнопку Start на панели сушилки.',
+    feedbackErds: DRYER_RELAY_FEEDBACK,
+    metricErds: [
+      { erd: '0x2012', label: 'Door Switch' },
+      { erd: '0xF013', label: 'Start / Status' },
+    ],
+    options: [
+      {
+        label: 'OFF',
+        erd: '0xF011',
+        hex: '0400000000',
+        steps: buildSmartHqRelayOffSteps(),
+        matchFeedback: ['all relays off', '0400000000'],
+        relayUpdate: { relay: 'all_off', on: false },
+      },
+      {
+        label: 'ON',
+        erd: '0xF011',
+        hex: '0402000000',
+        steps: buildSmartHqRelayOnSteps('0402000000'),
+        matchFeedback: ['drum motor on', '0402000000'],
+        relayUpdate: { relay: 'motor', on: true },
+      },
+    ],
   },
   {
     id: 'dryer_igniter_gas',
     title: 'Igniter (свеча розжига)',
-    subtitle: 'Реле воспламенителя газовой горелки',
+    subtitle: 'Прямой тест воспламенителя газовой горелки (SmartHQ)',
     categories: ['dryer', 'other'],
     dryerFuel: 'gas',
-    controlType: 'pending_probe',
-    isProbe: true,
-    feedbackErds: ['0x2163', '0x200E'],
-    probeErds: ['0x200E', '0x2163', '0x008F', '0x0090'],
-    options: [],
+    controlType: 'toggle',
+    relayKey: 'igniter',
+    feedbackErds: DRYER_RELAY_FEEDBACK,
+    metricErds: [
+      { erd: '0xF014', label: 'Relay Feedback' },
+      { erd: '0xF311', label: 'Sensor 0xF311' },
+    ],
+    options: [
+      {
+        label: 'OFF',
+        erd: '0xF011',
+        hex: '0400000000',
+        steps: buildSmartHqRelayOffSteps(),
+        matchFeedback: ['all relays off', '0400000000'],
+        relayUpdate: { relay: 'all_off', on: false },
+      },
+      {
+        label: 'ON',
+        erd: '0xF011',
+        hex: '0401010000',
+        steps: buildSmartHqRelayOnSteps('0401010000'),
+        matchFeedback: ['igniter on', '0401010000'],
+        relayUpdate: { relay: 'igniter', on: true },
+      },
+    ],
+  },
+  {
+    id: 'dryer_steam_valve_gas',
+    title: 'Water / Steam Valve',
+    subtitle: 'Прямой тест клапана подачи воды на пар (SmartHQ)',
+    categories: ['dryer', 'other'],
+    dryerFuel: 'gas',
+    controlType: 'toggle',
+    relayKey: 'steam',
+    feedbackErds: DRYER_RELAY_FEEDBACK,
+    metricErds: [{ erd: '0xF014', label: 'Relay Feedback' }],
+    options: [
+      {
+        label: 'OFF',
+        erd: '0xF011',
+        hex: '0400000000',
+        steps: buildSmartHqRelayOffSteps(),
+        matchFeedback: ['all relays off', '0400000000'],
+        relayUpdate: { relay: 'all_off', on: false },
+      },
+      {
+        label: 'ON',
+        erd: '0xF011',
+        hex: '0401000001',
+        steps: buildSmartHqRelayOnSteps('0401000001'),
+        matchFeedback: ['steam valve on', '0401000001'],
+        relayUpdate: { relay: 'steam', on: true },
+      },
+    ],
   },
   {
     id: 'dryer_gas_solenoids',
@@ -98,20 +207,8 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
     dryerFuel: 'gas',
     controlType: 'pending_probe',
     isProbe: true,
-    feedbackErds: ['0x2163', '0x200E'],
-    probeErds: ['0x200E', '0x2163', '0x008F', '0x0090'],
-    options: [],
-  },
-  {
-    id: 'dryer_steam_valve_gas',
-    title: 'Steam Water Valve',
-    subtitle: 'Клапан подачи воды на пар (если установлен)',
-    categories: ['dryer', 'other'],
-    dryerFuel: 'gas',
-    controlType: 'pending_probe',
-    isProbe: true,
-    feedbackErds: ['0x2086', '0x208C', '0x200E'],
-    probeErds: ['0x2086', '0x208C', '0x200E'],
+    feedbackErds: ['0x2163', '0x200E', '0xF014'],
+    probeErds: ['0x200E', '0x2163', ...SERVICE_MODE_TELEMETRY_ERDS],
     options: [],
   },
 
@@ -132,15 +229,65 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
   },
   {
     id: 'dryer_motor_elec',
-    title: 'Drive Motor (барабан)',
-    subtitle: 'Реле электродвигателя привода барабана',
+    title: 'Drive / Drum Motor',
+    subtitle: 'Прямой тест двигателя барабана (SmartHQ 0xF163 → 0xF011)',
     categories: ['dryer'],
     dryerFuel: 'electric',
-    controlType: 'pending_probe',
-    isProbe: true,
-    feedbackErds: ['0x2000', '0x2001', '0x200E'],
-    probeErds: ['0x200E', '0x2000', '0x2001', '0x008F', '0x0090'],
-    options: [],
+    controlType: 'toggle',
+    relayKey: 'motor',
+    hintBanner:
+      'Дверь должна быть закрыта. Если барабан не стартует — нажмите кнопку Start на панели сушилки.',
+    feedbackErds: DRYER_RELAY_FEEDBACK,
+    metricErds: [
+      { erd: '0x2012', label: 'Door Switch' },
+      { erd: '0xF013', label: 'Start / Status' },
+    ],
+    options: [
+      {
+        label: 'OFF',
+        erd: '0xF011',
+        hex: '0400000000',
+        steps: buildSmartHqRelayOffSteps(),
+        matchFeedback: ['all relays off', '0400000000'],
+        relayUpdate: { relay: 'all_off', on: false },
+      },
+      {
+        label: 'ON',
+        erd: '0xF011',
+        hex: '0402000000',
+        steps: buildSmartHqRelayOnSteps('0402000000'),
+        matchFeedback: ['drum motor on', '0402000000'],
+        relayUpdate: { relay: 'motor', on: true },
+      },
+    ],
+  },
+  {
+    id: 'dryer_steam_valve_elec',
+    title: 'Water / Steam Valve',
+    subtitle: 'Прямой тест клапана подачи воды на пар (SmartHQ)',
+    categories: ['dryer'],
+    dryerFuel: 'electric',
+    controlType: 'toggle',
+    relayKey: 'steam',
+    feedbackErds: DRYER_RELAY_FEEDBACK,
+    options: [
+      {
+        label: 'OFF',
+        erd: '0xF011',
+        hex: '0400000000',
+        steps: buildSmartHqRelayOffSteps(),
+        matchFeedback: ['all relays off', '0400000000'],
+        relayUpdate: { relay: 'all_off', on: false },
+      },
+      {
+        label: 'ON',
+        erd: '0xF011',
+        hex: '0401000001',
+        steps: buildSmartHqRelayOnSteps('0401000001'),
+        matchFeedback: ['steam valve on', '0401000001'],
+        relayUpdate: { relay: 'steam', on: true },
+      },
+    ],
   },
   {
     id: 'dryer_heater_elec',
@@ -151,7 +298,7 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
     controlType: 'pending_probe',
     isProbe: true,
     feedbackErds: ['0x2163', '0x200E'],
-    probeErds: ['0x200E', '0x2163', '0x008F', '0x0090'],
+    probeErds: ['0x200E', '0x2163', ...SERVICE_MODE_TELEMETRY_ERDS],
     options: [],
   },
   {
@@ -165,18 +312,6 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
     feedbackErds: ['0x206F', '0x200E'],
     metricErds: [{ erd: '0x206F', label: 'Blocked Vent' }],
     probeErds: ['0x206F', '0x200E'],
-    options: [],
-  },
-  {
-    id: 'dryer_steam_valve_elec',
-    title: 'Steam Water Valve',
-    subtitle: 'Клапан подачи воды на пар (если установлен)',
-    categories: ['dryer'],
-    dryerFuel: 'electric',
-    controlType: 'pending_probe',
-    isProbe: true,
-    feedbackErds: ['0x2086', '0x208C', '0x200E'],
-    probeErds: ['0x2086', '0x208C', '0x200E'],
     options: [],
   },
 
@@ -368,7 +503,6 @@ export const COMPONENT_PROFILES: ComponentCardSpec[] = [
   },
 ];
 
-// Separate Consumer Cycle Controls (clearly distinct from Service Hardware Component Tests!)
 export const CONSUMER_CYCLE_CONTROLS: ComponentCardSpec[] = [
   {
     id: 'consumer_temp',
@@ -456,8 +590,13 @@ export function getConsumerControlsForCategory(cat: ApplianceCategory): Componen
 
 export function isServiceModeActive(liveErds: Record<string, LiveErdRecord>): boolean {
   const opMode = liveErds['0x200E']?.decodedSummary.toLowerCase() ?? '';
-  const srvReq = liveErds['0x0036']?.hex ?? '';
-  return opMode.includes('service') || opMode.includes('native') || srvReq === '01';
+  const srvHex = (liveErds['0x0036']?.rawHex || liveErds['0x0036']?.hex || '').toUpperCase();
+  return (
+    opMode.includes('service') ||
+    opMode.includes('native') ||
+    srvHex === '01' ||
+    srvHex === '0100'
+  );
 }
 
 export function isUiLocked(liveErds: Record<string, LiveErdRecord>): boolean {
@@ -473,10 +612,20 @@ export function isOptionActiveForCard(
   opt: ComponentStepOption,
   card: ComponentCardSpec,
   liveErds: Record<string, LiveErdRecord>,
+  activeRelays?: Record<ServiceRelayKey, boolean>,
 ): boolean {
+  if (card.relayKey && activeRelays) {
+    const isOn = activeRelays[card.relayKey];
+    if (opt.label.toLowerCase() === 'on') return isOn;
+    if (opt.label.toLowerCase() === 'off') return !isOn;
+  }
   const primary = liveErds[card.feedbackErds[0]];
   if (!primary || !opt.matchFeedback) return false;
   const valLow = primary.decodedSummary.toLowerCase();
   const hexLow = primary.hex.toLowerCase();
-  return opt.matchFeedback.some((needle) => valLow === needle || valLow.includes(needle) || hexLow === needle);
+  const rawLow = primary.rawHex.toLowerCase();
+  return opt.matchFeedback.some(
+    (needle) =>
+      valLow === needle || valLow.includes(needle) || hexLow === needle || rawLow === needle,
+  );
 }

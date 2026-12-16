@@ -4,11 +4,19 @@ import { BUS_ADDRESS_PRESETS } from '../services/geDiagnostics';
 import type { LiveErdRecord, LogMessage, ScannerStatus } from '../types/erd';
 import { IosSwitch } from './IosSwitch';
 
+export interface SnifferEntry {
+  id: number;
+  line: string;
+  cmdByte: string;
+  dedupKey: string;
+  isWrite: boolean;
+}
+
 interface RawSnifferViewProps {
   linkConnected: boolean;
   passiveSniffer: boolean;
   snifferRecording: boolean;
-  snifferLines: string[];
+  snifferEntries: SnifferEntry[];
   diagRunning: boolean;
   diagDone: number;
   diagTotal: number;
@@ -19,7 +27,8 @@ interface RawSnifferViewProps {
   onStartSnifferRec: () => void;
   onStopSnifferRec: () => void;
   onClearSnifferRec: () => void;
-  onCopySnifferLog: () => void;
+  onCopySnifferLog: (lines: string[]) => void;
+  onDownloadSnifferTxt: (lines: string[]) => void;
   onSendCmd: (cmd: Record<string, unknown>) => void;
   onDeepDiscovery: () => void;
   onStopDiag: () => void;
@@ -30,7 +39,7 @@ export function RawSnifferView({
   linkConnected,
   passiveSniffer,
   snifferRecording,
-  snifferLines,
+  snifferEntries,
   diagRunning,
   diagDone,
   diagTotal,
@@ -42,6 +51,7 @@ export function RawSnifferView({
   onStopSnifferRec,
   onClearSnifferRec,
   onCopySnifferLog,
+  onDownloadSnifferTxt,
   onSendCmd,
   onDeepDiscovery,
   onStopDiag,
@@ -54,7 +64,44 @@ export function RawSnifferView({
   const [scanEnd, setScanEnd] = useState('0x0040');
   const [erdFilter, setErdFilter] = useState('');
 
+  const [onlyWriteFilter, setOnlyWriteFilter] = useState(false);
+  const [collapseRepeats, setCollapseRepeats] = useState(true);
+
   const txBlocked = !linkConnected || passiveSniffer;
+
+  // Apply non-destructive filters on the 5000-line chronological ring buffer
+  const filteredSnifferLines = useMemo(() => {
+    const base = onlyWriteFilter
+      ? snifferEntries.filter((e) => e.isWrite)
+      : snifferEntries;
+
+    if (!collapseRepeats) {
+      return base.map((e) => e.line);
+    }
+
+    const collapsed: string[] = [];
+    let prevKey = '';
+    let repeatCount = 0;
+
+    for (const item of base) {
+      if (item.dedupKey === prevKey && collapsed.length > 0) {
+        repeatCount++;
+        const lastIdx = collapsed.length - 1;
+        collapsed[lastIdx] = `${collapsed[lastIdx].replace(/ \(×\d+\)$/, '')} (×${repeatCount})`;
+      } else {
+        prevKey = item.dedupKey;
+        repeatCount = 1;
+        collapsed.push(item.line);
+      }
+    }
+    return collapsed;
+  }, [collapseRepeats, onlyWriteFilter, snifferEntries]);
+
+  // Display newest entries at top of the log box while exporting chronological order
+  const displaySnifferLines = useMemo(
+    () => [...filteredSnifferLines].reverse().slice(0, 200),
+    [filteredSnifferLines],
+  );
 
   const respondedList = useMemo(() => {
     const q = erdFilter.trim().toLowerCase();
@@ -76,7 +123,7 @@ export function RawSnifferView({
 
   return (
     <div className="stack-list">
-      {/* Passive Sniffer (Listen-Only for Y-splitter) */}
+      {/* Passive Sniffer (Listen-Only for Y-splitter, 5000-line ring buffer) */}
       <section
         className={`oled-card ${passiveSniffer ? 'oled-card-service' : ''}`}
         aria-label="Passive Sniffer Listen-Only"
@@ -86,8 +133,8 @@ export function RawSnifferView({
             <h2 className="card-title-primary">Passive Sniffer (тихий режим для Y-сплиттера)</h2>
             <p className="card-subtitle">
               {passiveSniffer
-                ? 'Listen-Only активен: Auto-Poll остановлен, передача на шину заблокирована'
-                : 'Останавливает все запросы и слушает входящие кадры между платой и SmartHQ / UI'}
+                ? `Listen-Only активен · кольцевой буфер ${snifferEntries.length} / 5000`
+                : 'Останавливает все запросы и пишет входящие RX-кадры (буфер 5000 строк)'}
             </p>
           </div>
           <IosSwitch
@@ -98,55 +145,72 @@ export function RawSnifferView({
           />
         </div>
 
+        {/* Sniffer Filter Toggles */}
+        <div className="row-wrap">
+          <button
+            type="button"
+            className={`btn btn-sm ${onlyWriteFilter ? 'btn-amber' : 'btn-ghost'}`}
+            onClick={() => setOnlyWriteFilter((v) => !v)}
+          >
+            Только Write (0xA2){onlyWriteFilter ? ' ✓' : ''}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${collapseRepeats ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setCollapseRepeats((v) => !v)}
+          >
+            Скрывать повторы (x3){collapseRepeats ? ' ✓' : ''}
+          </button>
+        </div>
+
         <div className="row-wrap">
           {!snifferRecording ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-green"
-              onClick={onStartSnifferRec}
-            >
+            <button type="button" className="btn btn-sm btn-green" onClick={onStartSnifferRec}>
               Старт записи
             </button>
           ) : (
-            <button
-              type="button"
-              className="btn btn-sm btn-danger"
-              onClick={onStopSnifferRec}
-            >
-              Стоп ({snifferLines.length})
+            <button type="button" className="btn btn-sm btn-danger" onClick={onStopSnifferRec}>
+              Стоп ({snifferEntries.length})
             </button>
           )}
 
           <button
             type="button"
             className="btn btn-sm btn-primary"
-            disabled={snifferLines.length === 0}
-            onClick={onCopySnifferLog}
+            disabled={filteredSnifferLines.length === 0}
+            onClick={() => onCopySnifferLog(filteredSnifferLines)}
           >
-            Скопировать лог ({snifferLines.length})
+            Скопировать лог ({filteredSnifferLines.length})
           </button>
 
-          {snifferLines.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={onClearSnifferRec}
-            >
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={filteredSnifferLines.length === 0}
+            onClick={() => onDownloadSnifferTxt(filteredSnifferLines)}
+          >
+            Скачать .txt
+          </button>
+
+          {snifferEntries.length > 0 && (
+            <button type="button" className="btn btn-sm btn-ghost" onClick={onClearSnifferRec}>
               Очистить
             </button>
           )}
         </div>
 
         <div className="log-box" aria-live="polite">
-          {snifferLines.length === 0 ? (
+          {displaySnifferLines.length === 0 ? (
             <div className="log-line">
               {snifferRecording
-                ? 'Запись активна — ожидание входящих RX-кадров с шины...'
+                ? onlyWriteFilter
+                  ? 'Запись активна — ожидание Write-команд (0xA2 / 0xF1)...'
+                  : 'Запись активна — ожидание входящих RX-кадров с шины...'
                 : 'Нажмите «Старт записи» и включите Passive Sniffer для захвата кадров с Y-сплиттера.'}
             </div>
           ) : (
-            snifferLines.slice(0, 120).map((line, idx) => (
-              <div key={`${idx}-${line.slice(0, 18)}`} className="log-line log-raw">
+            displaySnifferLines.map((line, idx) => (
+              <div key={`${idx}-${line.slice(0, 20)}`} className="log-line log-raw">
                 {line}
               </div>
             ))
@@ -258,7 +322,7 @@ export function RawSnifferView({
             aria-label="ERD"
             value={manualErd}
             onChange={(e) => setManualErd(e.target.value)}
-            placeholder="0x0001"
+            placeholder="0xF011"
           />
           <button
             type="button"
@@ -275,7 +339,7 @@ export function RawSnifferView({
             aria-label="HEX payload"
             value={manualHex}
             onChange={(e) => setManualHex(e.target.value)}
-            placeholder="01"
+            placeholder="04 02 00 00 00"
           />
           <button
             type="button"
@@ -352,7 +416,7 @@ export function RawSnifferView({
                   </div>
                   <div className="sensor-val">{rec.decodedSummary}</div>
                   <div className="row-between">
-                    <span className="tech-meta">HEX: {rec.hex} · src {rec.src || '—'}</span>
+                    <span className="tech-meta">HEX: {rec.rawHex || rec.hex} · src {rec.src || '—'}</span>
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"

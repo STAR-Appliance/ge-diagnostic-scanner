@@ -5,24 +5,29 @@ import {
   isOptionActiveForCard,
   isServiceModeActive,
   isUiLocked,
+  SERVICE_MODE_ENTER_STEPS,
+  SERVICE_MODE_EXIT_STEPS,
   type ComponentCardSpec,
   type DryerFuelType,
+  type ServiceRelayKey,
+  type WriteStep,
 } from '../services/componentProfiles';
 import { getErdEntry } from '../services/erdDecoder';
 import {
   getApplianceLabelEn,
   getCatalogWritableErds,
+  SERVICE_MODE_TELEMETRY_ERDS,
   type ApplianceCategory,
 } from '../services/geDiagnostics';
 import type { LiveErdRecord } from '../types/erd';
 import { IosSwitch } from './IosSwitch';
 
 export interface WriteRequestPayload {
-  erd: string;
-  hex: string;
   label: string;
+  steps: WriteStep[];
   readAfter: string[];
   forceConfirm?: boolean;
+  relayUpdate?: { relay: ServiceRelayKey | 'all_off'; on: boolean };
 }
 
 interface ComponentControlViewProps {
@@ -34,6 +39,7 @@ interface ComponentControlViewProps {
   passiveSniffer: boolean;
   diagRunning: boolean;
   liveErds: Record<string, LiveErdRecord>;
+  activeRelays: Record<ServiceRelayKey, boolean>;
   showTechHex: boolean;
   pendingWrite: WriteRequestPayload | null;
   onRequestWrite: (req: WriteRequestPayload) => void;
@@ -52,6 +58,7 @@ export function ComponentControlView({
   passiveSniffer,
   diagRunning,
   liveErds,
+  activeRelays,
   showTechHex,
   pendingWrite,
   onRequestWrite,
@@ -94,6 +101,9 @@ export function ComponentControlView({
   }, [applianceCategory, liveErds, rwSearch, showAdvancedRw]);
 
   const getFeedbackBadge = (card: ComponentCardSpec): string => {
+    if (card.relayKey) {
+      return activeRelays[card.relayKey] ? 'ON' : 'OFF';
+    }
     for (const id of card.feedbackErds) {
       const rec = liveErds[id];
       if (!rec) continue;
@@ -144,11 +154,7 @@ export function ComponentControlView({
               >
                 Probe
               </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={onOpenSniffer}
-              >
+              <button type="button" className="btn btn-sm btn-ghost" onClick={onOpenSniffer}>
                 Sniffer
               </button>
             </div>
@@ -159,7 +165,8 @@ export function ComponentControlView({
 
     const statusText = getFeedbackBadge(card);
     const isActiveOn =
-      statusText.toLowerCase().includes('on') ||
+      (card.relayKey ? activeRelays[card.relayKey] : false) ||
+      statusText.toLowerCase() === 'on' ||
       statusText.toLowerCase().includes('enabled') ||
       statusText.toLowerCase().includes('active') ||
       statusText.toLowerCase().includes('locked') ||
@@ -183,6 +190,12 @@ export function ComponentControlView({
           <span className={`pill-tag ${isActiveOn ? 'pill-green' : ''}`}>{statusText}</span>
         </div>
 
+        {card.hintBanner && (
+          <div className="hint-callout" role="note">
+            {card.hintBanner}
+          </div>
+        )}
+
         {card.metricErds && card.metricErds.length > 0 && (
           <div className="metric-strip">
             {card.metricErds.map((m) => {
@@ -193,7 +206,10 @@ export function ComponentControlView({
                     {m.label}
                     {showTechHex ? ` (${m.erd})` : ''}
                   </div>
-                  <div className="metric-chip-val">{rec ? rec.decodedSummary : '—'}</div>
+                  <div className="metric-chip-val">
+                    {rec ? rec.decodedSummary : '—'}
+                    {showTechHex && rec ? ` [${rec.rawHex || rec.hex}]` : ''}
+                  </div>
                 </div>
               );
             })}
@@ -203,18 +219,21 @@ export function ComponentControlView({
         {card.controlType === 'toggle' || card.controlType === 'segmented' ? (
           <div className="segmented-control" role="group" aria-label={card.title}>
             {card.options.map((opt) => {
-              const active = isOptionActiveForCard(opt, card, liveErds);
+              const active = isOptionActiveForCard(opt, card, liveErds, activeRelays);
               const isOffLabel = opt.label.toLowerCase() === 'off';
               const activeCls = active
                 ? isOffLabel
                   ? 'seg-btn-active-off'
                   : 'seg-btn-active'
                 : '';
-              const resolvedErd = card.dynamicDrumLight
-                ? serviceModeOn
-                  ? '0x217C'
-                  : '0x217D'
-                : opt.erd;
+              const resolvedSteps: WriteStep[] = opt.steps
+                ? opt.steps
+                : [
+                    {
+                      erd: card.dynamicDrumLight ? (serviceModeOn ? '0x217C' : '0x217D') : opt.erd,
+                      hex: opt.hex,
+                    },
+                  ];
               return (
                 <button
                   key={`${card.id}-${opt.label}-${opt.hex}`}
@@ -223,11 +242,11 @@ export function ComponentControlView({
                   className={`seg-btn ${activeCls}`}
                   onClick={() =>
                     onRequestWrite({
-                      erd: resolvedErd,
-                      hex: opt.hex,
                       label: `${card.title}: ${opt.label}`,
+                      steps: resolvedSteps,
                       readAfter: card.dynamicDrumLight ? ['0x217C', '0x217D'] : card.feedbackErds,
                       forceConfirm: opt.dangerous,
+                      relayUpdate: opt.relayUpdate,
                     })
                   }
                 >
@@ -252,11 +271,11 @@ export function ComponentControlView({
                 }`}
                 onClick={() =>
                   onRequestWrite({
-                    erd: opt.erd,
-                    hex: opt.hex,
                     label: `${card.title}: ${opt.label}`,
+                    steps: opt.steps ?? [{ erd: opt.erd, hex: opt.hex }],
                     readAfter: card.feedbackErds,
                     forceConfirm: opt.dangerous,
+                    relayUpdate: opt.relayUpdate,
                   })
                 }
               >
@@ -271,7 +290,9 @@ export function ComponentControlView({
             <span className="tech-meta">
               {card.dynamicDrumLight
                 ? `Target: ${serviceModeOn ? '0x217C' : '0x217D'} · Verify: 0x217C`
-                : `Feedback: ${card.feedbackErds.join(', ')}`}
+                : card.relayKey
+                  ? 'Seq: 0xF163 (0101/0100) → 0xF011 (5B mask)'
+                  : `Feedback: ${card.feedbackErds.slice(0, 4).join(', ')}`}
             </span>
             <button
               type="button"
@@ -298,14 +319,14 @@ export function ComponentControlView({
         </section>
       )}
 
-      {/* Simplified Service Mode Card */}
+      {/* Simplified Service Mode Card with real SmartHQ multi-step sequence */}
       <section className={`oled-card ${serviceModeOn ? 'oled-card-service' : ''}`} aria-label="Service Mode">
         <div className="row-between">
           <div>
             <h2 className="card-title-primary">Режим диагностики (Service Mode)</h2>
             <p className="card-subtitle">
               {serviceModeOn ? 'Сервисный режим активен' : 'Обычный режим (Consumer)'}
-              {showTechHex ? ' · 0x0036' : ''}
+              {showTechHex ? ' · 0x0036 → 0x0032 → 0xF163 → 0xF011' : ''}
             </p>
           </div>
           <IosSwitch
@@ -315,10 +336,12 @@ export function ComponentControlView({
             label="Режим диагностики (Service Mode)"
             onToggle={() =>
               onRequestWrite({
-                erd: '0x0036',
-                hex: serviceModeOn ? '00' : '01',
                 label: serviceModeOn ? 'Выключить Service Mode' : 'Включить Service Mode',
-                readAfter: ['0x0036', '0x200E'],
+                steps: serviceModeOn ? SERVICE_MODE_EXIT_STEPS : SERVICE_MODE_ENTER_STEPS,
+                readAfter: serviceModeOn
+                  ? ['0x0036', '0x200E']
+                  : ['0x0036', '0x200E', ...SERVICE_MODE_TELEMETRY_ERDS],
+                relayUpdate: { relay: 'all_off', on: false },
               })
             }
           />
@@ -331,9 +354,8 @@ export function ComponentControlView({
             disabled={txBlocked}
             onClick={() =>
               onRequestWrite({
-                erd: '0x0004',
-                hex: uiLocked ? '01' : '02',
                 label: uiLocked ? 'UI Unlock' : 'UI Lock',
+                steps: [{ erd: '0x0004', hex: uiLocked ? '01' : '02' }],
                 readAfter: ['0x0004', '0x2083'],
               })
             }
@@ -347,11 +369,11 @@ export function ComponentControlView({
             disabled={txBlocked}
             onClick={() =>
               onRequestWrite({
-                erd: '0x0032',
-                hex: '01',
                 label: 'Reset Board (перезагрузка платы)',
+                steps: [{ erd: '0x0032', hex: '01' }],
                 readAfter: ['0x0001'],
                 forceConfirm: true,
+                relayUpdate: { relay: 'all_off', on: false },
               })
             }
           >
@@ -365,7 +387,7 @@ export function ComponentControlView({
           <div className="confirm-title">Подтвердить команду: {pendingWrite.label}?</div>
           {showTechHex && (
             <div className="tech-meta">
-              WRITE {pendingWrite.erd} = 0x{pendingWrite.hex}
+              {pendingWrite.steps.map((s) => `${s.erd}=${s.hex}`).join(' → ')}
             </div>
           )}
           <div className="row-wrap">
@@ -393,9 +415,7 @@ export function ComponentControlView({
                 Профиль: {dryerFuel === 'gas' ? 'Gas Dryer' : 'Electric Dryer'}
               </h3>
               <p className="card-subtitle">
-                {dryerFuelAutoDetected
-                  ? 'Определено автоматически по модели'
-                  : 'Выбрано вручную'}
+                {dryerFuelAutoDetected ? 'Определено автоматически по модели' : 'Выбрано вручную'}
               </p>
             </div>
             <span className={`pill-tag ${dryerFuel === 'gas' ? 'pill-amber' : 'pill-blue'}`}>
@@ -451,11 +471,7 @@ export function ComponentControlView({
             <h3 className="card-title-primary">Extended Writable Registers</h3>
             <p className="card-subtitle">Дополнительные RW-регистры словаря</p>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setShowAdvancedRw((v) => !v)}
-          >
+          <button type="button" className="btn btn-sm" onClick={() => setShowAdvancedRw((v) => !v)}>
             {showAdvancedRw ? 'Скрыть' : 'Показать'}
           </button>
         </div>
@@ -504,9 +520,8 @@ export function ComponentControlView({
                               disabled={txBlocked}
                               onClick={() =>
                                 onRequestWrite({
-                                  erd: entry.id,
-                                  hex: byteHex,
                                   label: `${meta?.name ?? entry.id}: ${valLabel}`,
+                                  steps: [{ erd: entry.id, hex: byteHex }],
                                   readAfter: [entry.id],
                                 })
                               }
@@ -534,9 +549,8 @@ export function ComponentControlView({
                         disabled={txBlocked}
                         onClick={() =>
                           onRequestWrite({
-                            erd: entry.id,
-                            hex: hexDraft,
                             label: entry.name,
+                            steps: [{ erd: entry.id, hex: hexDraft }],
                             readAfter: [entry.id],
                           })
                         }

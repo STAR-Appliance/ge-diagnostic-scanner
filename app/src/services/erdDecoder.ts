@@ -114,8 +114,32 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
     return { summary: '(empty)', fields: [] };
   }
 
+  const normId = normalizeErdId(erdId);
+
+  // SmartHQ Service Mode Load Control Mask (0xF011) & Relay Gate (0xF163)
+  if (normId === '0xF011') {
+    const clean = hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
+    let label = `Mask 0x${clean}`;
+    if (clean === '0402000000') label = 'Drive / Drum Motor ON';
+    else if (clean === '0401000001') label = 'Water / Steam Valve ON';
+    else if (clean === '0401010000') label = 'Igniter ON';
+    else if (clean === '0400000000' || /^0400+$/.test(clean) || /^0+$/.test(clean)) label = 'All Relays OFF';
+    return {
+      summary: label,
+      fields: [{ label: 'Load Mask', value: label }],
+    };
+  }
+  if (normId === '0xF163') {
+    const clean = hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
+    const label = clean === '0101' ? 'Relay Gate ENABLED' : clean === '0100' ? 'Relay Gate OFF' : `0x${clean}`;
+    return {
+      summary: label,
+      fields: [{ label: 'Relay Gate', value: label }],
+    };
+  }
+
   // Dedicated GEA2 Service Error Codes bitmask (0x2004 from hawk/viper dryer specs)
-  if (normalizeErdId(erdId) === '0x2004' && bytes.length >= 4) {
+  if (normId === '0x2004' && bytes.length >= 4) {
     const faults: string[] = [];
     const b2 = bytes[2];
     const b3 = bytes[3];
@@ -243,4 +267,31 @@ export function decodeErdPayload(erdId: string, hex: string): { summary: string;
         : `0x${trimmedHex}`;
 
   return { summary, fields: decoded };
+}
+
+/** Extract a clean numeric reading from an ERD payload for real-time graphing. */
+export function extractNumericSample(erdId: string, rawHex: string): number | null {
+  const bytes = hexToBytes(rawHex);
+  if (bytes.length === 0) return null;
+  const entry = getErdEntry(erdId);
+  if (entry && entry.fields.length > 0) {
+    const f = entry.fields[0];
+    const t = f.type.toLowerCase();
+    if (t === 'string' || t === 'raw') return null;
+    const val = readBigEndianInt(bytes, f.offset, Math.max(1, f.size || 1), t.startsWith('i'));
+    const low = f.name.toLowerCase();
+    if (low.includes('fahrenheit x 100') || low.includes('degreesfx100')) return val / 100;
+    if (low.includes('fahrenheit x 10') || low.includes('degreesfx10')) return val / 10;
+    if (low.includes('kelvin x 32')) return ((val / 32 - 273.15) * 9) / 5 + 32;
+    return val;
+  }
+  if (bytes.length === 1) return bytes[0];
+  if (bytes.length === 2) return (bytes[0] << 8) | bytes[1];
+  if (bytes.length >= 4) {
+    // Prefer first 2 bytes as unsigned 16-bit sensor reading if bytes 2..3 are zero/meta
+    const hi16 = (bytes[0] << 8) | bytes[1];
+    const lo16 = (bytes[2] << 8) | bytes[3];
+    return hi16 === 0 && lo16 > 0 ? lo16 : hi16;
+  }
+  return bytes[0];
 }

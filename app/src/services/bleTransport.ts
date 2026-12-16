@@ -280,7 +280,11 @@ export class GeBleTransport {
   }
 
   private async writePayload(payload: Record<string, unknown>): Promise<void> {
-    const json = JSON.stringify(payload);
+    const normalized: Record<string, unknown> = { ...payload };
+    if (normalized.cmd === 'write' && typeof normalized.hex === 'string') {
+      normalized.hex = normalized.hex.replace(/^0x/i, '').replace(/\s+/g, '').toUpperCase();
+    }
+    const json = JSON.stringify(normalized);
     if (this.activeKind === 'ws') {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         throw new Error('WebSocket не подключён');
